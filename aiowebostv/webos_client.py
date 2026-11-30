@@ -61,6 +61,11 @@ WOL_PACKET_INTERVAL = 0.1  # seconds between rounds
 # Network interfaces that can wake the TV, p2pInfo (Wi-Fi Direct) can not
 WOL_INTERFACES = {"wired": "wiredInfo", "wifi": "wifiInfo"}
 
+# "passive" can leave the TV unable to turn the screen back on
+LEGACY_SCREEN_PAYLOAD = {"standbyMode": "active"}
+# Platform versions below this may lack the tvpower screen service
+LEGACY_SCREEN_OS_VERSION = 5
+
 _LOGGER = logging.getLogger(__package__)
 
 
@@ -858,6 +863,12 @@ class WebOsClient:
         self.tv_state.power_state = payload
         self.tv_state.is_on = self._is_tv_on()
         self.tv_state.is_screen_on = self._is_screen_on()
+        if self.tv_state.power_state.get("state") == "Screen Off":
+            # only a TV that reports the screen state says so, otherwise
+            # the first set_screen_state finds out: no read-only request
+            # tells the TVs apart, and webOS 4.0 has tvpower turnOnScreen
+            # but answers 404 for turnOffScreen
+            self.tv_state.screen_state_reported = True
         await self.do_state_update_callbacks()
 
     async def set_current_app_state(self, app_id: str) -> None:
@@ -1419,9 +1430,67 @@ class WebOsClient:
 
     async def set_screen_state(self, on: bool) -> None:  # noqa: FBT001
         """Set screen on or off."""
-        if self.tv_state.is_screen_on == on:
+        if self.tv_state.screen_state_reported is False:
+            await self._set_legacy_screen_state(on)
             return
-        await self.request(ep.TURN_ON_SCREEN if on else ep.TURN_OFF_SCREEN)
+        if self.tv_state.screen_state_reported and self.tv_state.is_screen_on == on:
+            # the TV reports the screen state, so it is already set
+            return
+        try:
+            await self.request(ep.TURN_ON_SCREEN if on else ep.TURN_OFF_SCREEN)
+        except WebOsTvServiceNotFoundError:
+            _LOGGER.debug(
+                "set_screen_state(%s): no tvpower service, using tv.power",
+                self.host,
+            )
+            await self._set_legacy_screen_state(on)
+            return
+        except WebOsTvResponseTypeError:
+            # the TV refuses to set the screen state it is already in
+            if self.tv_state.is_screen_on != on:
+                raise
+            if on:
+                # webOS 4.x tvpower always says the screen is on, also
+                # when tv.power turned it off, only tv.power turns it on
+                with suppress(WebOsTvServiceNotFoundError):
+                    await self._set_legacy_screen_state(on)
+                    return
+        self.tv_state.screen_state_reported = True
+
+    async def _set_legacy_screen_state(self, on: bool) -> None:  # noqa: FBT001
+        """Set screen on or off through the tv.power service."""
+        uri = ep.TURN_ON_SCREEN_LEGACY if on else ep.TURN_OFF_SCREEN_LEGACY
+        try:
+            await self.request(uri, LEGACY_SCREEN_PAYLOAD)
+        except WebOsTvServiceNotFoundError:
+            # a 404 carries no response to read an error code from
+            raise
+        except WebOsTvResponseTypeError as err:
+            # webOS 4.x answers POWER_ERROR_0005 but sets the screen state
+            if err.args[0]["payload"].get("errorCode") != "POWER_ERROR_0005":
+                raise
+        # tv.power works, so this TV does not report the screen state
+        self.tv_state.screen_state_reported = False
+        # the TV reports no screen state, so assume the command worked
+        self.tv_state.is_screen_on = on
+        await self.do_state_update_callbacks()
+
+    @property
+    def screen_state_assumed(self) -> bool:
+        """Return True if the screen state is a guess, not reported by the TV."""
+        if (reported := self.tv_state.screen_state_reported) is not None:
+            # learned from a screen command or a "Screen Off" power state
+            return not reported
+        # unknown until the first screen command, guess from the platform
+        # version, webOS 4.x reports 4.4 (2018) or 4.9 and 4.10 (2019)
+        version = self.tv_info.hello.get("deviceOSReleaseVersion")
+        if not isinstance(version, str):
+            # missing, or sent as null or another type
+            return False
+        try:
+            return int(version.split(".")[0]) < LEGACY_SCREEN_OS_VERSION
+        except ValueError:
+            return False
 
     # Inputs
     async def get_inputs(self) -> dict[str, Any] | None:
