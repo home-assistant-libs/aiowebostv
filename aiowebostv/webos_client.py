@@ -1483,7 +1483,10 @@ class WebOsClient:
             return not reported
         # unknown until the first screen command, guess from the platform
         # version, webOS 4.x reports 4.4 (2018) or 4.9 and 4.10 (2019)
-        version = self.tv_info.hello.get("deviceOSReleaseVersion", "")
+        version = self.tv_info.hello.get("deviceOSReleaseVersion")
+        if not isinstance(version, str):
+            # missing, or sent as null or another type
+            return False
         try:
             return int(version.split(".")[0]) < LEGACY_SCREEN_OS_VERSION
         except ValueError:

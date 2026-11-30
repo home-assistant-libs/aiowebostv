@@ -48,6 +48,7 @@ from .conftest import (
 pytestmark = pytest.mark.asyncio
 
 FULL_PAYLOAD = object()
+MISSING = object()
 
 
 async def push_and_wait(
@@ -2276,17 +2277,19 @@ async def test_set_screen_state_legacy_error(
         ("11.2.0", False),
         ("", False),
         ("unknown", False),
-        (None, False),
+        (None, False),  # sent as null
+        (4, False),
+        (MISSING, False),
     ],
 )
 async def test_screen_state_assumed_from_version(
     connected_client: WebOsClient,
-    version: str | None,
+    version: object,
     assumed: bool,  # noqa: FBT001
 ) -> None:
     """Test the platform version is the guess before a screen command."""
     connected_client.tv_info.hello = (
-        {} if version is None else {"deviceOSReleaseVersion": version}
+        {} if version is MISSING else {"deviceOSReleaseVersion": version}
     )
     assert connected_client.tv_state.screen_state_reported is None
 
