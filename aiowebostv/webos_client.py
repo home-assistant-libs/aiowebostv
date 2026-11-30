@@ -5,32 +5,42 @@ import base64
 import copy
 import json
 import logging
+import socket
 from asyncio import Future, Task
 from asyncio.queues import Queue
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Generator, Iterable
+from contextlib import contextmanager, suppress
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import aiohttp
 from aiohttp import ClientSession, ClientWebSocketResponse, WSMsgType
+from wakeonlan import create_magic_packet
 
 from . import endpoints as ep
 from .exceptions import (
     WebOsTvCommandError,
     WebOsTvCommandTimeoutError,
+    WebOsTvConnectionError,
     WebOsTvPairError,
     WebOsTvRegistrationError,
     WebOsTvResponseTypeError,
     WebOsTvServiceNotFoundError,
+    WebOsTvWakeError,
 )
 from .handshake import REGISTRATION_MESSAGE
 from .models import WebOsTvInfo, WebOsTvState
 
 CONNECT_TIMEOUT = 2  # Timeout for connecting to the TV
-RECEIVE_TIMEOUT = 10  # Timeout for receiving messages using ws.receive_json
+RECEIVE_TIMEOUT = 10  # Timeout for receiving a handshake message
+# Timeout for the user to answer the pairing prompt, above the 120s after
+# which the TV cancels the prompt and replies with an error
+PAIRING_TIMEOUT = 130
 REQUEST_TIMEOUT = 20  # Timeout for waiting for a response to a request
+CLOSE_TIMEOUT = 1  # Timeout for the websocket closing handshake
+# Timeout for tasks and state update callbacks to finish when closing
+CLOSEOUT_TIMEOUT = 5
 
 HEARTBEAT = 5
 
@@ -42,10 +52,79 @@ INPUT_WS_MAX_MSG_SIZE = 8 * 1024  # 8KB, not expecting any messages
 WS_PORT = 3000
 WSS_PORT = 3001
 
+WOL_BROADCAST_ADDRESS = "255.255.255.255"
+WOL_PORT = 9
+# Send a few spaced rounds of magic packets, a TV in deep standby or a
+# dozing Wi-Fi access point can miss a single packet
+WOL_PACKET_COUNT = 3
+WOL_PACKET_INTERVAL = 0.1  # seconds between rounds
+# Network interfaces that can wake the TV, p2pInfo (Wi-Fi Direct) can not
+WOL_INTERFACES = {"wired": "wiredInfo", "wifi": "wifiInfo"}
+
 # "passive" can leave the TV unable to turn the screen back on
 LEGACY_SCREEN_PAYLOAD = {"standbyMode": "active"}
 
 _LOGGER = logging.getLogger(__package__)
+
+
+@contextmanager
+def _handshake_step(step: str) -> Generator[None]:
+    """Raise WebOsTvConnectionError for a handshake step that failed.
+
+    A timeout or a send on a closed connection would not say which step.
+    """
+    try:
+        yield
+    except TimeoutError as err:
+        error = f"Timed out waiting for the {step} response"
+        raise WebOsTvConnectionError(error) from err
+    except aiohttp.ClientError as err:
+        error = f"Connection failed during the {step}: {err}"
+        raise WebOsTvConnectionError(error) from err
+
+
+def _create_wake_socket() -> socket.socket:
+    """Create a non-blocking UDP socket that can send broadcasts."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setblocking(False)  # noqa: FBT003
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+def normalize_mac(mac: str) -> str | None:
+    """Return the MAC address as lowercase colon separated, None if invalid."""
+    if "/" in mac:
+        # create_magic_packet accepts a SecureOn password after a slash
+        return None
+    try:
+        packet = create_magic_packet(mac)
+    except ValueError:
+        return None
+    # The packet starts with 6 bytes of 0xFF followed by the MAC address
+    return packet[6:12].hex(":")
+
+
+def parse_mac_addresses(connection: dict[str, Any]) -> dict[str, str]:
+    """Return the valid wired and Wi-Fi MAC addresses from the connection info."""
+    macs = {}
+    for name, interface in WOL_INTERFACES.items():
+        info = connection.get(interface)
+        if not isinstance(info, dict):
+            continue
+        mac = info.get("macAddress")
+        if isinstance(mac, str) and (normalized := normalize_mac(mac)):
+            macs[name] = normalized
+    return macs
+
+
+def _retrieve_exception(future: Future) -> None:
+    """Mark the exception of a done future as retrieved."""
+    if not future.cancelled():
+        future.exception()
 
 
 class WebOsClient:
@@ -85,37 +164,95 @@ class WebOsClient:
         self._rx_tasks: set[Task] = set()
         self._subscriptions: dict[str, int] = {}
         self._prefer_wss = True
+        # Survives tv_info.clear() on reconnect, used to wake the TV when it is off
+        self._mac_addresses: dict[str, str] = {}
 
     async def connect(self) -> bool:
-        """Connect to webOS TV device."""
-        if self.is_connected():
-            _LOGGER.debug("connect(%s): already connected", self.host)
-            return True
+        """Connect to webOS TV device.
 
-        if self.connect_task_active() and self.connect_result is not None:
-            _LOGGER.debug("connect(%s): connection already in progress", self.host)
-            return await self.connect_result
+        Cancelling a caller does not stop the connection attempt, it is shared
+        by all callers and keeps running in the background. Use `disconnect()`
+        to stop it.
+
+        If the previous connection is still closing, wait for it to close and
+        connect again.
+
+        Raises WebOsTvPairError if pairing fails, the user has to pair again,
+        and WebOsTvConnectionError for any other failure. Returns False if
+        disconnect() stops the attempt.
+        """
+        while True:
+            if self.is_connected():
+                _LOGGER.debug("connect(%s): already connected", self.host)
+                return True
+
+            task = self.connect_task
+            if task is None or task.done() or self.connect_result is None:
+                break
+
+            if not self.connect_result.done():
+                _LOGGER.debug("connect(%s): connection already in progress", self.host)
+                return await self._wait_connect_result(self.connect_result)
+
+            # The connect task outlives its result while the connection
+            # closes, wait for it and check again, a concurrent caller may
+            # have started the next connection attempt meanwhile.
+            _LOGGER.debug("connect(%s): waiting for connection to close", self.host)
+            await asyncio.wait({task})
 
         self.connect_result = self._loop.create_future()
+        # All callers may be cancelled before the attempt fails, mark the
+        # exception retrieved so it is not logged as never retrieved
+        self.connect_result.add_done_callback(_retrieve_exception)
         self.connect_task = asyncio.create_task(
             self.connect_handler(self.connect_result)
         )
-        return await self.connect_result
+        return await self._wait_connect_result(self.connect_result)
+
+    @staticmethod
+    async def _wait_connect_result(result: Future[bool]) -> bool:
+        """Wait for the shared connect result.
+
+        Awaiting the future directly would cancel it when the caller is
+        cancelled. asyncio.wait() leaves it running, unlike asyncio.shield()
+        it does not report the exception when no caller is left waiting.
+        """
+        await asyncio.wait({result})
+        return result.result()
 
     async def disconnect(self) -> None:
-        """Disconnect from webOS TV device."""
-        if self.connect_task is not None and not self.connect_task.done():
+        """Disconnect from webOS TV device.
+
+        If the caller is cancelled, it is cancelled without waiting for the
+        connection to finish closing, the closing continues in the background.
+        """
+        task = self.connect_task
+        if task is not None and not task.done():
             _LOGGER.debug("disconnect(%s): disconnecting", self.host)
-            self.connect_task.cancel()
-            try:
-                await self.connect_task
-            except asyncio.CancelledError:
-                _LOGGER.debug("disconnect(%s): connect task cancelled", self.host)
-                if self.connect_result is not None and not self.connect_result.done():
-                    self.connect_result.set_result(False)
+            task.cancel()
+            # Wait without awaiting the task, its CancelledError would be
+            # indistinguishable from the caller's own cancellation
+            await asyncio.wait({task})
+            if not task.cancelled():
+                # Raise an error from the connection, as awaiting the task did
+                task.result()
+                return
+            _LOGGER.debug("disconnect(%s): connect task cancelled", self.host)
+            if self.connect_result is not None and not self.connect_result.done():
+                self.connect_result.set_result(False)
             return
 
         _LOGGER.debug("disconnect(%s): already disconnected", self.host)
+
+    @property
+    def mac_addresses(self) -> dict[str, str]:
+        """Return the wired and Wi-Fi MAC addresses of the TV.
+
+        Reported by the TV on connect and kept when the TV disconnects or
+        reconnecting fails. Empty if the TV never reported them, like
+        webOS 2.0 and older.
+        """
+        return dict(self._mac_addresses)
 
     def is_registered(self) -> bool:
         """Paired with the tv."""
@@ -126,9 +263,15 @@ class WebOsClient:
         return self.connect_task is not None and not self.connect_task.done()
 
     def is_connected(self) -> bool:
-        """Return true if connected to the tv."""
+        """Return true if connected to the tv.
+
+        False while the connection closes, the connect task is still active
+        then and the connect result still reports the connection it made.
+        """
         return (
-            self.connect_task_active()
+            self.connection is not None
+            and not self.connection.closed
+            and self.connect_task_active()
             and self.connect_result is not None
             and self.connect_result.done()
             and self.connect_result.exception() is None
@@ -149,7 +292,7 @@ class WebOsClient:
         return handshake
 
     async def _ws_connect(self, uri: str, max_msg_size: int) -> ClientWebSocketResponse:
-        """Create websocket connection."""
+        """Create websocket connection, raise WebOsTvConnectionError on failure."""
         _LOGGER.debug(
             "connect(%s): uri: %s, max_msg_size: %s", self.host, uri, max_msg_size
         )
@@ -158,13 +301,20 @@ class WebOsClient:
             assert self.client_session is not None
 
         # webOS uses self-signed certificates, disable SSL certificate validation
-        async with asyncio.timeout(self.timeout_connect):
-            return await self.client_session.ws_connect(
-                uri,
-                heartbeat=self.heartbeat,
-                ssl=False,
-                max_msg_size=max_msg_size,
-            )
+        try:
+            async with asyncio.timeout(self.timeout_connect):
+                return await self.client_session.ws_connect(
+                    uri,
+                    heartbeat=self.heartbeat,
+                    ssl=False,
+                    max_msg_size=max_msg_size,
+                )
+        except TimeoutError as err:
+            error = f"Timed out connecting to {uri}"
+            raise WebOsTvConnectionError(error) from err
+        except aiohttp.ClientError as err:
+            error = f"Failed to connect to {uri}: {err!r}"
+            raise WebOsTvConnectionError(error) from err
 
     async def close_client_session(self) -> None:
         """Close client session if we created it."""
@@ -188,14 +338,9 @@ class WebOsClient:
         first, second = (wss_uri, ws_uri) if self._prefer_wss else (ws_uri, wss_uri)
         try:
             return await self._ws_connect(first, MAIN_WS_MAX_MSG_SIZE)
-        # ClientConnectionError: port closed/reset or TLS error
-        # WSServerHandshakeError: firmware enforces the other scheme
-        # TimeoutError: port accepts TCP but never answers the handshake
-        except (
-            aiohttp.ClientConnectionError,
-            aiohttp.WSServerHandshakeError,
-            TimeoutError,
-        ) as err:
+        # Port closed/reset, TLS error, firmware enforcing the other scheme or
+        # a port that accepts TCP but never answers the handshake
+        except WebOsTvConnectionError as err:
             _LOGGER.debug(
                 "connect(%s): %s failed (%r), falling back", self.host, first, err
             )
@@ -209,19 +354,49 @@ class WebOsClient:
             self.client_session = ClientSession()
             self.created_client_session = True
 
+    async def _receive_handshake_msg(
+        self, ws: ClientWebSocketResponse
+    ) -> dict[str, Any]:
+        """Receive a handshake message.
+
+        Raise WebOsTvConnectionError if the connection closes or the message
+        is malformed, instead of a TypeError, ValueError or KeyError. A missing
+        or null payload is returned as an empty dict.
+        """
+        msg = await ws.receive()
+        if msg.type is not WSMsgType.TEXT:
+            error = f"Connection closed during handshake: {msg.type.name} {msg.data}"
+            raise WebOsTvConnectionError(error)
+        try:
+            response = json.loads(msg.data)
+        except ValueError as err:
+            error = f"Invalid handshake message {msg.data!r}"
+            raise WebOsTvConnectionError(error) from err
+        if not isinstance(response, dict) or not isinstance(response.get("type"), str):
+            error = f"Invalid handshake message {response}"
+            raise WebOsTvConnectionError(error)
+        payload = response.get("payload")
+        if payload is None:
+            response["payload"] = {}
+        elif not isinstance(payload, dict):
+            error = f"Invalid handshake message payload {response}"
+            raise WebOsTvConnectionError(error)
+        return response
+
     async def _get_hello_info(self, ws: ClientWebSocketResponse) -> None:
         """Get hello info."""
         _LOGGER.debug("send(%s): hello", self.host)
-        await ws.send_json({"id": "hello", "type": "hello", "payload": {}})
-        async with asyncio.timeout(RECEIVE_TIMEOUT):
-            response = await ws.receive_json()
+        with _handshake_step("hello"):
+            await ws.send_json({"id": "hello", "type": "hello", "payload": {}})
+            async with asyncio.timeout(RECEIVE_TIMEOUT):
+                response = await self._receive_handshake_msg(ws)
         _LOGGER.debug("recv(%s): %s", self.host, response)
 
         if response["type"] == "hello":
             self.tv_info.hello = response["payload"]
         else:
             error = f"Invalid response type {response}"
-            raise WebOsTvCommandError(error)
+            raise WebOsTvConnectionError(error)
 
     async def _get_pre_reg_system_info(self, ws: ClientWebSocketResponse) -> None:
         """Get system info before registration.
@@ -235,9 +410,10 @@ class WebOsClient:
             "payload": {},
         }
         _LOGGER.debug("send(%s): %s", self.host, request)
-        await ws.send_json(request)
-        async with asyncio.timeout(RECEIVE_TIMEOUT):
-            response = await ws.receive_json()
+        with _handshake_step("system info"):
+            await ws.send_json(request)
+            async with asyncio.timeout(RECEIVE_TIMEOUT):
+                response = await self._receive_handshake_msg(ws)
         _LOGGER.debug("recv(%s): %s", self.host, response)
 
         with suppress(WebOsTvResponseTypeError):
@@ -246,9 +422,10 @@ class WebOsClient:
     async def _send_registration(self, ws: ClientWebSocketResponse) -> dict[str, Any]:
         """Send the registration message and return the first response."""
         _LOGGER.debug("send(%s): registration", self.host)
-        await ws.send_json(self.registration_msg())
-        async with asyncio.timeout(RECEIVE_TIMEOUT):
-            response = await ws.receive_json()
+        with _handshake_step("registration"):
+            await ws.send_json(self.registration_msg())
+            async with asyncio.timeout(RECEIVE_TIMEOUT):
+                response = await self._receive_handshake_msg(ws)
         _LOGGER.debug("recv(%s): registration", self.host)
         return response
 
@@ -275,9 +452,12 @@ class WebOsClient:
 
         if (
             response["type"] == "response"
-            and response.get("payload", {}).get("pairingType") == "PROMPT"
+            and response["payload"].get("pairingType") == "PROMPT"
         ):
-            response = await ws.receive_json(timeout=RECEIVE_TIMEOUT)
+            # The user answers the prompt on the TV
+            with _handshake_step("pairing prompt"):
+                async with asyncio.timeout(PAIRING_TIMEOUT):
+                    response = await self._receive_handshake_msg(ws)
             _LOGGER.debug("recv(%s): pairing", self.host)
         _LOGGER.debug(
             "pairing(%s): type: %s, error: %s",
@@ -290,9 +470,7 @@ class WebOsClient:
         if response["type"] == "registered":
             # Keep the stored key if the TV sends no new one, so a
             # reconnect that works today keeps working.
-            self.client_key = (
-                response.get("payload", {}).get("client-key") or self.client_key
-            )
+            self.client_key = response["payload"].get("client-key") or self.client_key
         if not self.client_key:
             error = "Client key not set, pairing failed."
             raise WebOsTvPairError(error)
@@ -327,6 +505,8 @@ class WebOsClient:
 
         with suppress(WebOsTvServiceNotFoundError):
             self.tv_info.connection = await self.get_connection_info()
+        if mac_addresses := parse_mac_addresses(self.tv_info.connection):
+            self._mac_addresses = mac_addresses
 
         subscribe_state_updates = {
             self.subscribe_power_state(self.set_power_state),
@@ -362,8 +542,37 @@ class WebOsClient:
             if not task.done():
                 task.cancel()
 
+        # Requests from the callback tasks were already cancelled with them
+        self._fail_pending_requests()
+
+    def _fail_pending_requests(self) -> None:
+        """Fail the pending requests, the connection closed.
+
+        Fail them instead of cancelling them, the caller was not cancelled
+        and would mistake a CancelledError for its own cancellation.
+        """
         for future in self.futures.values():
-            future.cancel()
+            if not future.done():
+                future.set_exception(WebOsTvCommandError("Connection closed"))
+                # Mark it retrieved, a request that fails sending before it
+                # awaits the future would leave it never retrieved
+                future.exception()
+
+    @staticmethod
+    async def _close_websockets(*web_sockets: ClientWebSocketResponse | None) -> None:
+        """Close websockets, abort the ones the TV does not close in time."""
+        close_tasks = {
+            asyncio.create_task(web_socket.close())
+            for web_socket in web_sockets
+            if web_socket is not None and not web_socket.closed
+        }
+        if not close_tasks:
+            return
+        _, pending = await asyncio.wait(close_tasks, timeout=CLOSE_TIMEOUT)
+        for task in pending:
+            task.cancel()  # aiohttp aborts the connection on cancel
+        if pending:
+            await asyncio.wait(pending)
 
     async def _closeout_tasks(
         self,
@@ -371,6 +580,18 @@ class WebOsClient:
         input_ws: ClientWebSocketResponse | None,
     ) -> None:
         """Cancel all tasks and close connections."""
+        # Report not connected and reject new commands while closing
+        self.connection = None
+        self.input_connection = None
+
+        # Close the websockets before cancelling the receive tasks, cancelling
+        # a pending receive() makes aiohttp drop the connection without waiting
+        # for the TV's CLOSE reply.
+        close_task = asyncio.create_task(self._close_websockets(main_ws, input_ws))
+        while not close_task.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.shield(close_task)
+
         closeout = set()
 
         self._cancel_tasks()
@@ -380,28 +601,39 @@ class WebOsClient:
 
         closeout.update(self._rx_tasks)
 
-        if main_ws is not None:
-            closeout.add(asyncio.create_task(main_ws.close()))
-        if input_ws is not None:
-            closeout.add(asyncio.create_task(input_ws.close()))
         if self.created_client_session:
             closeout.add(asyncio.create_task(self.close_client_session()))
 
-        self.connection = None
-        self.input_connection = None
+        # Report the cleared state only if this connection reported state,
+        # a failed connect attempt leaves the reported state unchanged
+        state_reported = self.do_state_update
         self.do_state_update = False
         self.tv_state.clear()
 
-        if self.state_update_callbacks:
+        if state_reported and self.state_update_callbacks:
             closeout.add(asyncio.create_task(self._call_state_update_callbacks()))
 
         if not closeout:
             return
 
-        closeout_task = asyncio.create_task(asyncio.wait(closeout))
+        # Bounded, a task or state update callback that does not finish
+        # (e.g. a callback awaiting disconnect()) must not block disconnect()
+        closeout_task = asyncio.create_task(
+            asyncio.wait(closeout, timeout=CLOSEOUT_TIMEOUT)
+        )
         while not closeout_task.done():
             with suppress(asyncio.CancelledError):
                 await asyncio.shield(closeout_task)
+
+        _, pending = closeout_task.result()
+        for task in pending:
+            _LOGGER.warning(
+                "closeout(%s): %r did not finish within %ss, cancelling it",
+                self.host,
+                task.get_coro(),
+                CLOSEOUT_TIMEOUT,
+            )
+            task.cancel()
 
     async def connect_handler(self, res: Future) -> None:
         """Handle connection for webOS TV."""
@@ -428,53 +660,107 @@ class WebOsClient:
             await self._get_states_and_subscribe_state_updates()
             res.set_result(True)
             await asyncio.wait(self._rx_tasks, return_when=asyncio.FIRST_COMPLETED)
-        except TimeoutError:
-            _LOGGER.debug("timeout(%s): connection", self.host)
-            if not res.done():
-                res.set_exception(asyncio.TimeoutError)
         except Exception as ex:
             _LOGGER.debug("exception(%s): %r", self.host, ex, exc_info=True)
-            if not res.done():
-                res.set_exception(ex)
-            else:
+            if res.done():
                 raise
+            res.set_exception(self._connect_error(ex))
         finally:
             await self._closeout_tasks(main_ws, input_ws)
 
     @staticmethod
+    def _connect_error(err: Exception) -> Exception:
+        """Return the error connect() raises for a failed connection.
+
+        WebOsTvPairError, or WebOsTvConnectionError caused by the failure,
+        e.g. a request failing while getting the initial state.
+        """
+        if isinstance(err, WebOsTvPairError | WebOsTvConnectionError):
+            return err
+        error = WebOsTvConnectionError(
+            f"Failed to connect: {str(err) or type(err).__name__}"
+        )
+        error.__cause__ = err
+        return error
+
     async def callback_handler(
+        self,
         queue: Queue[dict[str, Any]],
         callback: Callable,
-        future: Future[dict[str, Any]],
+        processed: Future[None],
     ) -> None:
-        """Handle callbacks."""
+        """Handle callbacks.
+
+        Error messages are not passed to the callback, they carry no state.
+        A failing callback is logged and must not stop the handler, the
+        subscription would stop updating and subscribe() would wait for the
+        first update until the handler is cancelled. The first message always
+        resolves the processed future.
+        """
         with suppress(asyncio.CancelledError):
             while True:
                 msg = await queue.get()
-                payload = msg.get("payload")
-                await callback(payload)
-                if not future.done():
-                    future.set_result(msg)
+                if msg.get("type") == "error":
+                    _LOGGER.debug("subscription(%s): error %s", self.host, msg)
+                else:
+                    try:
+                        await callback(msg.get("payload"))
+                    except Exception:
+                        _LOGGER.exception(
+                            "subscription callback(%s): error for %s", self.host, msg
+                        )
+                if not processed.done():
+                    processed.set_result(None)
 
     def _process_text_message(self, data: str) -> None:
-        """Process text message."""
-        msg = json.loads(data)
+        """Process text message.
+
+        Skip a malformed message, it must not drop the connection.
+        """
+        try:
+            msg = json.loads(data)
+        except ValueError:
+            _LOGGER.warning("recv(%s): ignoring invalid JSON message", self.host)
+            return
+        if not isinstance(msg, dict):
+            _LOGGER.warning("recv(%s): ignoring non-object message", self.host)
+            return
         uid = msg.get("id")
+        if not isinstance(uid, int | str | None):
+            _LOGGER.warning("recv(%s): ignoring message with id %r", self.host, uid)
+            return
         # if we have a callback for this message, put it in the queue
-        # let the callback handle the message and mark the future as done
         if queue := self.callback_queues.get(uid):
             queue.put_nowait(msg)
-        elif future := self.futures.get(uid):
+        # Resolve the response future of a request, or of a subscribe request
+        # on its first message, without waiting for the callback, the request
+        # timeout covers the TV's response only
+        if (future := self.futures.get(uid)) and not future.done():
             future.set_result(msg)
 
     async def _rx_msgs_main_ws(self, web_socket: ClientWebSocketResponse) -> None:
-        """Receive messages from main websocket connection."""
-        async for raw_msg in web_socket:
-            _LOGGER.debug("recv(%s): %s", self.host, raw_msg)
-            if raw_msg.type is not WSMsgType.TEXT:
-                break
+        """Receive messages from main websocket connection.
 
-            self._process_text_message(raw_msg.data)
+        When the connection closes, reject new requests and fail the pending
+        ones, no response can arrive. While connecting, nothing waits for
+        this task, the requests would wait for their timeout.
+        """
+        try:
+            async for raw_msg in web_socket:
+                _LOGGER.debug("recv(%s): %s", self.host, raw_msg)
+                if raw_msg.type is not WSMsgType.TEXT:
+                    break
+
+                # Log and keep receiving, an error escaping here would drop the
+                # connection without logging the cause
+                try:
+                    self._process_text_message(raw_msg.data)
+                except Exception:
+                    _LOGGER.exception("recv(%s): error processing message", self.host)
+        finally:
+            if self.connection is web_socket:
+                self.connection = None
+            self._fail_pending_requests()
 
     async def _rx_msgs_input_ws(self, web_socket: ClientWebSocketResponse) -> None:
         """Receive messages from input websocket connection.
@@ -494,13 +780,21 @@ class WebOsClient:
 
         Do not await `disconnect()` from inside a callback. Connection
         teardown waits for running callbacks to finish, while `disconnect()`
-        waits for the teardown, so the two would deadlock. To disconnect in
-        response to a state change, schedule it as a separate task instead,
-        e.g. `asyncio.create_task(client.disconnect())`.
+        waits for the teardown, so the two wait for each other until the
+        teardown gives up after `CLOSEOUT_TIMEOUT` and cancels the callback.
+        To disconnect in response to a state change, schedule it as a
+        separate task instead, e.g. `asyncio.create_task(client.disconnect())`.
+
+        If connected, the callback is called with the current state. An error
+        it raises is logged, like for the state updates, the callback stays
+        registered.
         """
         self.state_update_callbacks.append(callback)
         if self.do_state_update:
-            await callback(self.tv_state)
+            try:
+                await callback(self.tv_state)
+            except Exception:
+                _LOGGER.exception("state update callback(%s): error", self.host)
 
     def set_volume_step_delay(self, step_delay_ms: float | None) -> None:
         """Set volume step delay in ms or None to disable step delay."""
@@ -591,19 +885,29 @@ class WebOsClient:
             with suppress(WebOsTvCommandError):
                 await self.subscribe_channels(self.set_channels_state)
 
-        if (
-            self.tv_state.channels
-            and app_id == "com.webos.app.livetv"
-            and self.tv_state.current_channel is None
-        ):
-            await asyncio.sleep(2)
-            with suppress(WebOsTvCommandError):
-                await self.subscribe_current_channel(self.set_current_channel_state)
+        if self.tv_state.channels and app_id == "com.webos.app.livetv":
+            if self.tv_state.current_channel is None:
+                await asyncio.sleep(2)
+                with suppress(WebOsTvCommandError):
+                    await self.subscribe_current_channel(self.set_current_channel_state)
         else:
+            await self._unsubscribe_channel()
             self.tv_state.current_channel = None
             self.tv_state.channel_info = None
 
         await self.do_state_update_callbacks()
+
+    async def _unsubscribe_channel(self) -> None:
+        """Unsubscribe from the current channel and channel info.
+
+        Both are only valid on Live TV, an update after leaving it would set
+        a stale channel. Unsubscribe the current channel first, its callback
+        may be subscribing to the channel info.
+        """
+        for uri in (ep.GET_CURRENT_CHANNEL, ep.GET_CHANNEL_INFO):
+            if uri in self._subscriptions:
+                with suppress(WebOsTvCommandError):
+                    await self.unsubscribe(uri)
 
     async def set_muted_state(self, muted: bool) -> None:  # noqa: FBT001
         """Set TV mute state callback."""
@@ -720,7 +1024,12 @@ class WebOsClient:
             raise WebOsTvCommandError(error)
 
         _LOGGER.debug("send(%s): %s", self.host, message)
-        await self.connection.send_json(message)
+        try:
+            await self.connection.send_json(message)
+        except (aiohttp.ClientError, ConnectionError) as err:
+            # The TV closed the connection, it is not closed out yet
+            error = f"Failed to send command: {err}"
+            raise WebOsTvCommandError(error) from err
 
     async def request(
         self,
@@ -744,8 +1053,6 @@ class WebOsClient:
         except TimeoutError as err:
             error = f"Response timed out for {uri} with uid {uid}"
             raise WebOsTvCommandTimeoutError(error) from err
-        except (asyncio.CancelledError, WebOsTvCommandError):
-            raise
         finally:
             del self.futures[uid]
 
@@ -780,19 +1087,22 @@ class WebOsClient:
 
     async def create_subscription_handler(
         self, uri: str, uid: int, callback: Callable
-    ) -> None:
+    ) -> Future[None]:
         """Create a subscription handler for a given uri & uid.
 
-        Create a queue to store the messages, a task to handle the messages
-        and a future to signal first subscription update processed.
+        Create a queue to store the messages, a task to handle the messages,
+        a future for the subscribe response and return a future to signal
+        the first subscription update processed.
         """
         self._subscriptions[uri] = uid
-        self.futures[uid] = future = self._loop.create_future()
+        self.futures[uid] = self._loop.create_future()
+        processed: Future[None] = self._loop.create_future()
         queue: Queue[dict[str, Any]] = asyncio.Queue()
         self.callback_queues[uid] = queue
         self.callback_tasks[uid] = asyncio.create_task(
-            self.callback_handler(queue, callback, future)
+            self.callback_handler(queue, callback, processed)
         )
+        return processed
 
     async def delete_subscription_handler(self, uri: str) -> None:
         """Delete a subscription handler for a given uri."""
@@ -818,37 +1128,56 @@ class WebOsClient:
     ) -> dict[str, Any]:
         """Subscribe to updates.
 
+        Replace an existing subscription to the uri, its handler would keep
+        receiving updates and could not be unsubscribed.
         Subscription use a fixed uid, pre-create a future and a handler.
         """
+        if uri in self._subscriptions:
+            await self.unsubscribe(uri)
         uid = self.command_count
         self.command_count += 1
-        await self.create_subscription_handler(uri, uid, callback)
+        processed = await self.create_subscription_handler(uri, uid, callback)
+        task = self.callback_tasks[uid]
 
         try:
-            return await self.request(
+            response = await self.request(
                 uri, payload=payload, cmd_type="subscribe", uid=uid
             )
+            await self._wait_first_update(uri, processed, task)
         except Exception:
-            await self.delete_subscription_handler(uri)
+            # The handler may have been deleted or replaced meanwhile
+            if self._subscriptions.get(uri) == uid:
+                await self.delete_subscription_handler(uri)
             raise
+
+        return response
+
+    @staticmethod
+    async def _wait_first_update(uri: str, processed: Future[None], task: Task) -> None:
+        """Wait for the callback to process the first subscription update.
+
+        So the state is set when subscribe returns. Not limited by the request
+        timeout, the callback may make requests of its own. Stop waiting if
+        the handler stops, it is cancelled when the subscription is deleted or
+        the connection closes.
+        """
+        await asyncio.wait({processed, task}, return_when=asyncio.FIRST_COMPLETED)
+        if not processed.done():
+            error = f"Subscription to {uri} closed"
+            raise WebOsTvCommandError(error)
 
     async def unsubscribe(self, uri: str) -> None:
         """Unsubscribe from updates by uri.
 
-        Send unsubscribe command and delete the subscription handler.
+        Send unsubscribe command and delete the subscription handler, also
+        when the command fails to send, the connection is closing then.
         uri is ignored by the TV, it is sent for debugging purposes.
         """
         uid = self._subscriptions[uri]
-        await self.command("unsubscribe", uri, uid=uid)
-        await self.delete_subscription_handler(uri)
-
-    async def resubscribe(
-        self, callback: Callable, uri: str, payload: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
-        """Resubscribe to updates by first unsubscribing and then subscribing."""
-        if uri in self._subscriptions:
-            await self.unsubscribe(uri)
-        return await self.subscribe(callback, uri, payload)
+        try:
+            await self.command("unsubscribe", uri, uid=uid)
+        finally:
+            await self.delete_subscription_handler(uri)
 
     async def input_command(self, message: str) -> None:
         """Execute TV input command."""
@@ -857,7 +1186,12 @@ class WebOsClient:
             raise WebOsTvCommandError(error)
 
         _LOGGER.debug("send(%s): %s", self.host, message)
-        await self.input_connection.send_str(message)
+        try:
+            await self.input_connection.send_str(message)
+        except (aiohttp.ClientError, ConnectionError) as err:
+            # The TV closed the connection, it is not closed out yet
+            error = f"Failed to send input command: {err}"
+            raise WebOsTvCommandError(error) from err
 
     # high level request handling
 
@@ -998,6 +1332,90 @@ class WebOsClient:
     async def power_on(self) -> dict[str, Any]:
         """Power on TV."""
         return await self.request(ep.POWER_ON)
+
+    async def turn_on(
+        self,
+        mac_addresses: Iterable[str] | None = None,
+        broadcast_address: str = WOL_BROADCAST_ADDRESS,
+        port: int = WOL_PORT,
+    ) -> None:
+        """Turn on the TV with Wake-on-LAN.
+
+        Magic packets are sent to mac_addresses, or to the MAC addresses the
+        TV reported on connect (self.mac_addresses), also when the TV is
+        still connected in standby. Does nothing if the TV is connected and on.
+
+        Wake-on-LAN gets no reply, returning does not mean the TV woke up.
+        The TV must support it (webOS 3.0 and newer) and have it enabled
+        ("Mobile TV On" / "Turn on via Wi-Fi").
+
+        Raises WebOsTvWakeError if no MAC address is known or the packets
+        could not be sent, and ValueError for an invalid MAC address.
+        """
+        if self.is_connected() and self.tv_state.is_on:
+            return
+
+        macs: list[str] = []
+        for mac in mac_addresses or self._mac_addresses.values():
+            if (normalized := normalize_mac(mac)) is None:
+                error = f"Invalid MAC address: {mac}"
+                raise ValueError(error)
+            if normalized not in macs:
+                macs.append(normalized)
+        if not macs:
+            error = "No MAC address known, can't turn on the TV with Wake-on-LAN"
+            raise WebOsTvWakeError(error)
+
+        await self._send_magic_packets(macs, broadcast_address, port)
+
+    async def _send_magic_packets(
+        self, macs: list[str], broadcast_address: str, port: int
+    ) -> None:
+        """Send rounds of magic packets to the MAC addresses."""
+        packets = [create_magic_packet(mac) for mac in macs]
+        _LOGGER.debug(
+            "turn_on(%s): Wake-on-LAN to %s via %s:%s",
+            self.host,
+            macs,
+            broadcast_address,
+            port,
+        )
+        # Send with a plain socket, a datagram transport passes send errors to
+        # its protocol together with errors from its reads (on Windows even
+        # when the sends succeed), and uvloop has no loop.sock_sendto. A UDP
+        # send does not block, a full buffer fails like any other send.
+        try:
+            sock = _create_wake_socket()
+        except OSError as err:
+            error = f"Failed to send Wake-on-LAN packets: {err}"
+            raise WebOsTvWakeError(error) from err
+
+        errors: list[OSError] = []
+        try:
+            for packet_round in range(WOL_PACKET_COUNT):
+                if packet_round:
+                    await asyncio.sleep(WOL_PACKET_INTERVAL)
+                for packet in packets:
+                    try:
+                        sock.sendto(packet, (broadcast_address, port))
+                    except OSError as err:
+                        errors.append(err)
+        finally:
+            sock.close()
+
+        # A packet that was sent may wake the TV, fail only if none was
+        sent_count = WOL_PACKET_COUNT * len(packets)
+        if len(errors) == sent_count:
+            error = f"Failed to send Wake-on-LAN packets: {errors[-1]}"
+            raise WebOsTvWakeError(error) from errors[-1]
+        if errors:
+            _LOGGER.debug(
+                "turn_on(%s): %s of %s Wake-on-LAN packets failed: %s",
+                self.host,
+                len(errors),
+                sent_count,
+                errors[-1],
+            )
 
     # 3D Mode
     async def turn_3d_on(self) -> dict[str, Any]:
@@ -1183,7 +1601,7 @@ class WebOsClient:
 
     async def subscribe_current_channel(self, callback: Callable) -> dict[str, Any]:
         """Subscribe to changes in the current tv channel."""
-        return await self.resubscribe(callback, ep.GET_CURRENT_CHANNEL)
+        return await self.subscribe(callback, ep.GET_CURRENT_CHANNEL)
 
     async def get_channel_info(self) -> dict[str, Any]:
         """Get the current channel info."""
@@ -1191,7 +1609,7 @@ class WebOsClient:
 
     async def subscribe_channel_info(self, callback: Callable) -> dict[str, Any]:
         """Subscribe to current channel info."""
-        return await self.resubscribe(callback, ep.GET_CHANNEL_INFO)
+        return await self.subscribe(callback, ep.GET_CHANNEL_INFO)
 
     async def set_channel(self, channel: str) -> dict[str, Any]:
         """Set the current channel."""

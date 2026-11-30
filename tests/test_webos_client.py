@@ -3,22 +3,29 @@
 import asyncio
 import base64
 import gc
-from collections.abc import Callable
+import json
+import logging
+import socket
+from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
+import pytest_asyncio
 from aiohttp.test_utils import unused_port
+from wakeonlan import create_magic_packet
 
 from aiowebostv import (
     WebOsClient,
     WebOsTvCommandError,
+    WebOsTvConnectionError,
     WebOsTvPairError,
     WebOsTvRegistrationError,
     WebOsTvServiceNotFoundError,
     WebOsTvState,
+    WebOsTvWakeError,
     webos_client,
 )
 from aiowebostv import endpoints as ep
@@ -27,7 +34,16 @@ from aiowebostv.exceptions import (
     WebOsTvResponseTypeError,
 )
 
-from .conftest import BOOT_ERROR, CLIENT_KEY, HOST, NEW_CLIENT_KEY, NOT_FOUND, FakeTv
+from .conftest import (
+    BOOT_ERROR,
+    CLIENT_KEY,
+    HOST,
+    NEW_CLIENT_KEY,
+    NOT_FOUND,
+    WIFI_MAC,
+    WIRED_MAC,
+    FakeTv,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -56,6 +72,16 @@ async def push_and_wait(
         client.unregister_state_update_callback(on_state)
 
 
+def mock_ws(frames: list[dict[str, Any]]) -> AsyncMock:
+    """Return a websocket mock receiving the frames as text messages."""
+    ws = AsyncMock()
+    ws.receive.side_effect = [
+        aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(frame), None)
+        for frame in frames
+    ]
+    return ws
+
+
 async def assert_disconnected(client: WebOsClient) -> None:
     """Wait for a failed connection to clean up and assert it is disconnected."""
     assert client.connect_task is not None
@@ -79,7 +105,10 @@ async def test_connect(connected_client: WebOsClient, fake_tv: FakeTv) -> None:
     assert client.tv_info.hello == {"x": 1}
     assert client.tv_info.system["modelName"] == "OLED55C1"
     assert client.tv_info.software["product_name"] == "webOSTV 6.0"
-    assert "wifiInfo" in client.tv_info.connection
+    assert client.mac_addresses == {
+        "wired": WIRED_MAC.lower(),
+        "wifi": WIFI_MAC.lower(),
+    }
 
     state = client.tv_state
     assert state.is_on
@@ -111,6 +140,61 @@ async def test_concurrent_connect(client: WebOsClient, fake_tv: FakeTv) -> None:
     assert [msg["type"] for msg in fake_tv.received].count("hello") == 1
 
 
+async def test_cancelled_connect_caller(client: WebOsClient, fake_tv: FakeTv) -> None:
+    """Test cancelling a connect caller does not cancel the shared attempt."""
+    fake_tv.responses.pop(ep.GET_POWER_STATE)
+    cancelled = asyncio.create_task(client.connect())
+    waiting = asyncio.create_task(client.connect())
+    await fake_tv.wait_for_message("subscribe", ep.GET_POWER_STATE)
+
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+
+    assert client.connect_result is not None
+    assert not client.connect_result.cancelled()
+    assert not client.is_connected()
+
+    await fake_tv.push(ep.GET_POWER_STATE, {"state": "Active"})
+    assert await waiting
+    assert client.is_connected()
+
+
+async def test_cancelled_connect_caller_then_connect_fails(
+    client: WebOsClient, fake_tv: FakeTv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test a failed connect nobody waits for anymore does not log an error."""
+    monkeypatch.setattr(webos_client, "REQUEST_TIMEOUT", 0.05)
+    fake_tv.responses.pop(ep.GET_POWER_STATE)
+
+    unhandled_exceptions: list[dict[str, Any]] = []
+    loop = asyncio.get_running_loop()
+    orig_handler = loop.get_exception_handler()
+    loop.set_exception_handler(
+        lambda _loop, context: unhandled_exceptions.append(context)
+    )
+    try:
+        connect = asyncio.create_task(client.connect())
+        await fake_tv.wait_for_message("subscribe", ep.GET_POWER_STATE)
+        connect.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await connect
+
+        await assert_disconnected(client)
+        assert client.connect_result is not None
+        assert client.connect_result.done()
+
+        # Drop the result like a new connect attempt does, a never retrieved
+        # exception is logged when the future is garbage collected
+        client.connect_result = None
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(orig_handler)
+
+    assert unhandled_exceptions == []
+
+
 @pytest.mark.usefixtures("fake_tv")
 async def test_pairing() -> None:
     """Test pairing a client without a client key."""
@@ -123,6 +207,44 @@ async def test_pairing() -> None:
         await client.disconnect()
 
     assert client.client_key == NEW_CLIENT_KEY
+
+
+async def test_pairing_slower_than_receive_timeout(
+    fake_tv: FakeTv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test the user gets longer than the receive timeout to accept pairing."""
+    monkeypatch.setattr(webos_client, "RECEIVE_TIMEOUT", 0.05)
+    fake_tv.pairing_delay = 0.2
+    client = WebOsClient(HOST)
+
+    try:
+        assert await client.connect()
+    finally:
+        await client.disconnect()
+
+    assert client.client_key == NEW_CLIENT_KEY
+
+
+async def test_pairing_timeout(
+    fake_tv: FakeTv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test the pairing prompt wait is bounded when the TV does not answer."""
+    monkeypatch.setattr(webos_client, "PAIRING_TIMEOUT", 0.1)
+    fake_tv.pairing_delay = 5
+    client = WebOsClient(HOST)
+
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    with pytest.raises(
+        WebOsTvConnectionError, match="Timed out waiting for the pairing prompt"
+    ) as exc_info:
+        await client.connect()
+    assert isinstance(exc_info.value.__cause__, TimeoutError)
+
+    # The pairing timeout, not the receive timeout or the TV's answer
+    assert loop.time() - start < 1
+    await assert_disconnected(client)
+    assert client.client_key is None
 
 
 @pytest.mark.parametrize("pairing", ["reject", "no_key"])
@@ -172,8 +294,7 @@ async def test_check_registration_first_frame(
     frames: list[dict[str, Any]], client_key: str | None, error: str | None
 ) -> None:
     """Test _check_registration handles the first frame by type."""
-    ws = AsyncMock()
-    ws.receive_json.side_effect = frames
+    ws = mock_ws(frames)
     client = WebOsClient(HOST)
     # Skip the signed-manifest retry: that path is covered by the
     # registration tests, this test is about the frame-type dispatch.
@@ -190,8 +311,7 @@ async def test_check_registration_first_frame(
 
 async def test_check_registration_registered_without_key_keeps_stored_key() -> None:
     """Test a registered frame without a key keeps the stored key."""
-    ws = AsyncMock()
-    ws.receive_json.side_effect = [{"type": "registered", "payload": {}}]
+    ws = mock_ws([{"type": "registered", "payload": {}}])
     client = WebOsClient(HOST)
     client.client_key = "stored-key"
     client.signed_manifest = False
@@ -203,11 +323,12 @@ async def test_check_registration_registered_without_key_keeps_stored_key() -> N
 
 async def test_check_registration_both_manifests_rejected() -> None:
     """Test the second rejection raises the TV's own message."""
-    ws = AsyncMock()
-    ws.receive_json.side_effect = [
-        {"type": "error", "error": "403 Pairing rejected: signed manifest"},
-        {"type": "error", "error": "403 Pairing rejected: unsigned manifest"},
-    ]
+    ws = mock_ws(
+        [
+            {"type": "error", "error": "403 Pairing rejected: signed manifest"},
+            {"type": "error", "error": "403 Pairing rejected: unsigned manifest"},
+        ]
+    )
     client = WebOsClient(HOST)
 
     with pytest.raises(WebOsTvPairError, match="unsigned manifest"):
@@ -222,11 +343,12 @@ async def test_check_registration_error_with_stored_key(
     signed_manifest: bool,  # noqa: FBT001
 ) -> None:
     """Test a registration error on a paired TV is transient, not a pair error."""
-    ws = AsyncMock()
-    ws.receive_json.side_effect = [
-        {"type": "error", "error": BOOT_ERROR},
-        {"type": "error", "error": BOOT_ERROR},
-    ]
+    ws = mock_ws(
+        [
+            {"type": "error", "error": BOOT_ERROR},
+            {"type": "error", "error": BOOT_ERROR},
+        ]
+    )
     client = WebOsClient(HOST, CLIENT_KEY)
     client.signed_manifest = signed_manifest
 
@@ -239,11 +361,12 @@ async def test_check_registration_error_with_stored_key(
 
 async def test_check_registration_prompt_error_with_stored_key() -> None:
     """Test an error in the prompt step is a pair error, even with a stored key."""
-    ws = AsyncMock()
-    ws.receive_json.side_effect = [
-        {"type": "response", "payload": {"pairingType": "PROMPT"}},
-        {"type": "error", "error": "403 User denied access"},
-    ]
+    ws = mock_ws(
+        [
+            {"type": "response", "payload": {"pairingType": "PROMPT"}},
+            {"type": "error", "error": "403 User denied access"},
+        ]
+    )
     client = WebOsClient(HOST, "revoked-key")
 
     with pytest.raises(WebOsTvPairError, match="User denied access"):
@@ -289,6 +412,27 @@ async def test_registration_signed_manifest_rejected(
     assert "READ_UPDATE_INFO" in unsigned["permissions"]
 
 
+async def test_registration_unsigned_mac_addresses(
+    client: WebOsClient, fake_tv: FakeTv
+) -> None:
+    """Test the MAC addresses are available with the unsigned manifest.
+
+    Real TVs reject software info without the signed READ_UPDATE_INFO
+    permission, but still report the connection info.
+    """
+    fake_tv.reject_signed = True
+    fake_tv.responses[ep.GET_SOFTWARE_INFO] = None
+
+    assert await client.connect()
+
+    assert not client.signed_manifest
+    assert client.tv_info.software == {}
+    assert client.mac_addresses == {
+        "wired": WIRED_MAC.lower(),
+        "wifi": WIFI_MAC.lower(),
+    }
+
+
 async def test_registration_unsigned_after_rejection(
     client: WebOsClient, fake_tv: FakeTv
 ) -> None:
@@ -314,7 +458,7 @@ async def test_registration_error_while_booting(
         await client.connect()
 
     await assert_disconnected(client)
-    assert isinstance(WebOsTvRegistrationError(), WebOsTvCommandError)
+    assert isinstance(WebOsTvRegistrationError(), WebOsTvConnectionError)
     assert client.signed_manifest
     assert client.client_key == CLIENT_KEY
 
@@ -346,10 +490,74 @@ async def test_invalid_hello_response(client: WebOsClient, fake_tv: FakeTv) -> N
     """Test an invalid hello response fails the connection."""
     fake_tv.hello_type = "error"
 
-    with pytest.raises(WebOsTvCommandError, match="Invalid response type"):
+    with pytest.raises(WebOsTvConnectionError, match="Invalid response type"):
         await client.connect()
 
     await assert_disconnected(client)
+
+
+@pytest.mark.parametrize(
+    ("hello_reply", "error"),
+    [
+        ("close", "Connection closed during handshake"),
+        ("not json", "Invalid handshake message"),
+        ("[1]", "Invalid handshake message"),
+        ('{"payload": {}}', "Invalid handshake message"),
+        ('{"type": "hello", "payload": [1]}', "Invalid handshake message payload"),
+    ],
+)
+async def test_malformed_handshake_message(
+    client: WebOsClient, fake_tv: FakeTv, hello_reply: str, error: str
+) -> None:
+    """Test a malformed handshake message or close raises a connection error."""
+    fake_tv.hello_reply = hello_reply
+
+    with pytest.raises(WebOsTvConnectionError, match=error):
+        await client.connect()
+
+    await assert_disconnected(client)
+
+
+async def test_check_registration_registered_null_payload() -> None:
+    """Test a registered frame with a null payload keeps the stored key."""
+    ws = mock_ws([{"type": "registered", "payload": None}])
+    client = WebOsClient(HOST, "stored-key")
+    client.signed_manifest = False
+
+    await client._check_registration(ws)
+
+    assert client.client_key == "stored-key"
+
+
+async def test_handshake_send_error() -> None:
+    """Test a handshake send on a closed connection raises a connection error."""
+    ws = AsyncMock()
+    error = aiohttp.ClientConnectionResetError("Cannot write to closing transport")
+    ws.send_json.side_effect = error
+    client = WebOsClient(HOST)
+
+    with pytest.raises(
+        WebOsTvConnectionError, match="Connection failed during the hello"
+    ) as exc_info:
+        await client._get_hello_info(ws)
+
+    assert exc_info.value.__cause__ is error
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (KeyError("socketPath"), "Failed to connect: 'socketPath'"),
+        (RuntimeError(), "Failed to connect: RuntimeError"),
+    ],
+)
+async def test_connect_error_wraps(error: Exception, message: str) -> None:
+    """Test an unexpected connect failure is a connection error caused by it."""
+    wrapped = WebOsClient._connect_error(error)
+
+    assert isinstance(wrapped, WebOsTvConnectionError)
+    assert str(wrapped) == message
+    assert wrapped.__cause__ is error
 
 
 async def test_is_connected_during_failed_connect_closeout(
@@ -358,11 +566,37 @@ async def test_is_connected_during_failed_connect_closeout(
     """Test is_connected does not raise while a failed connection closes out."""
     fake_tv.hello_type = "error"
 
-    with pytest.raises(WebOsTvCommandError):
+    with pytest.raises(WebOsTvConnectionError):
         await client.connect()
 
     assert client.connect_task_active()
     assert not client.is_connected()
+    await assert_disconnected(client)
+
+
+@pytest.mark.parametrize(
+    ("msg_type", "uri"),
+    [("request", ep.GET_SOFTWARE_INFO), ("subscribe", ep.GET_POWER_STATE)],
+)
+async def test_tv_closes_during_connect(
+    client: WebOsClient, fake_tv: FakeTv, msg_type: str, uri: str
+) -> None:
+    """Test the TV closing while connecting fails connect without a timeout.
+
+    Nothing waits for the receive task while connecting, the pending request
+    must fail when it ends instead of after the request timeout.
+    """
+    del fake_tv.responses[uri]
+    connect = asyncio.create_task(client.connect())
+    await fake_tv.wait_for_message(msg_type, uri)
+
+    assert fake_tv.main_ws is not None
+    await fake_tv.main_ws.close()
+
+    with pytest.raises(WebOsTvConnectionError, match="Connection closed") as exc_info:
+        await asyncio.wait_for(connect, 1)
+    # The failed setup request is the cause
+    assert isinstance(exc_info.value.__cause__, WebOsTvCommandError)
     await assert_disconnected(client)
 
 
@@ -373,7 +607,9 @@ async def test_connect_timeout(
     monkeypatch.setattr(webos_client, "RECEIVE_TIMEOUT", 0.05)
     fake_tv.respond_to_hello = False
 
-    with pytest.raises(TimeoutError):
+    with pytest.raises(
+        WebOsTvConnectionError, match="Timed out waiting for the hello response"
+    ):
         await client.connect()
 
     await assert_disconnected(client)
@@ -396,22 +632,51 @@ async def test_connect_unreachable(
             client_session=session if external_session else None,
         )
 
-        with pytest.raises((aiohttp.ClientConnectionError, TimeoutError)):
+        with pytest.raises(WebOsTvConnectionError, match="connect") as exc_info:
             await client.connect()
+        assert isinstance(
+            exc_info.value.__cause__, aiohttp.ClientConnectionError | TimeoutError
+        )
 
         await assert_disconnected(client)
 
 
-MAIN_WS_ERRORS = [
-    aiohttp.ClientConnectionError(),
-    aiohttp.WSServerHandshakeError(None, ()),
-    TimeoutError(),
-]
+WS_CONNECT_ERROR = WebOsTvConnectionError("Failed to connect")
 
 
 def _uris(ws_connect: AsyncMock) -> list[str]:
     """Return the URIs passed to a patched _ws_connect."""
     return [call.args[0] for call in ws_connect.call_args_list]
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (aiohttp.ClientConnectionError("refused"), "Failed to connect to ws://"),
+        (
+            aiohttp.WSServerHandshakeError(MagicMock(), (), status=403),
+            "Failed to connect to ws://",
+        ),
+        (TimeoutError(), "Timed out connecting to ws://"),
+    ],
+)
+@pytest.mark.usefixtures("fake_tv")
+async def test_ws_connect_error(error: Exception, message: str) -> None:
+    """Test failing to open a websocket raises a connection error."""
+    client = WebOsClient(HOST)
+    client._ensure_client_session()
+    assert client.client_session is not None
+
+    try:
+        with (
+            patch.object(client.client_session, "ws_connect", side_effect=error),
+            pytest.raises(WebOsTvConnectionError, match=message) as exc_info,
+        ):
+            await client._ws_connect(f"ws://{HOST}:3000", 1024)
+    finally:
+        await client.close_client_session()
+
+    assert exc_info.value.__cause__ is error
 
 
 async def test_main_ws_prefers_wss() -> None:
@@ -426,23 +691,23 @@ async def test_main_ws_prefers_wss() -> None:
     assert _uris(ws_connect) == [wss_uri, wss_uri]
 
 
-@pytest.mark.parametrize("error", MAIN_WS_ERRORS)
-async def test_main_ws_falls_back_to_ws_and_remembers(error: Exception) -> None:
+async def test_main_ws_falls_back_to_ws_and_remembers() -> None:
     """Test falling back to ws when wss fails, and preferring ws afterwards."""
     client = WebOsClient(HOST)
     wss_uri = f"wss://{HOST}:{webos_client.WSS_PORT}"
     ws_uri = f"ws://{HOST}:{webos_client.WS_PORT}"
     ws = object()
 
-    with patch.object(client, "_ws_connect", side_effect=[error, ws, ws]) as ws_connect:
+    with patch.object(
+        client, "_ws_connect", side_effect=[WS_CONNECT_ERROR, ws, ws]
+    ) as ws_connect:
         assert await client._create_main_ws() is ws
         assert await client._create_main_ws() is ws
 
     assert _uris(ws_connect) == [wss_uri, ws_uri, ws_uri]
 
 
-@pytest.mark.parametrize("error", MAIN_WS_ERRORS)
-async def test_main_ws_falls_back_to_wss_after_ws_preference(error: Exception) -> None:
+async def test_main_ws_falls_back_to_wss_after_ws_preference() -> None:
     """Test returning to wss when the remembered ws scheme fails."""
     client = WebOsClient(HOST)
     wss_uri = f"wss://{HOST}:{webos_client.WSS_PORT}"
@@ -452,7 +717,7 @@ async def test_main_ws_falls_back_to_wss_after_ws_preference(error: Exception) -
     with patch.object(
         client,
         "_ws_connect",
-        side_effect=[aiohttp.ClientConnectionError(), ws, error, ws, ws],
+        side_effect=[WS_CONNECT_ERROR, ws, WS_CONNECT_ERROR, ws, ws],
     ) as ws_connect:
         for _ in range(3):
             assert await client._create_main_ws() is ws
@@ -469,9 +734,9 @@ async def test_main_ws_both_schemes_fail_keeps_preference() -> None:
     with patch.object(
         client,
         "_ws_connect",
-        side_effect=[TimeoutError(), TimeoutError(), object()],
+        side_effect=[WS_CONNECT_ERROR, WS_CONNECT_ERROR, object()],
     ) as ws_connect:
-        with pytest.raises(TimeoutError):
+        with pytest.raises(WebOsTvConnectionError):
             await client._create_main_ws()
         await client._create_main_ws()
 
@@ -506,6 +771,208 @@ async def test_disconnect(connected_client: WebOsClient) -> None:
     assert states == [True, False]
     # The client created its own session, so it closes it on disconnect
     assert client.client_session is None
+
+
+async def test_disconnect_closes_websockets_gracefully(
+    connected_client: WebOsClient,
+) -> None:
+    """Test disconnect completes the closing handshake on both websockets."""
+    main_ws = connected_client.connection
+    input_ws = connected_client.input_connection
+    assert main_ws is not None
+    assert input_ws is not None
+
+    await connected_client.disconnect()
+
+    assert main_ws.close_code == aiohttp.WSCloseCode.OK
+    assert input_ws.close_code == aiohttp.WSCloseCode.OK
+
+
+async def test_disconnect_tv_does_not_answer_close(
+    client: WebOsClient, fake_tv: FakeTv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test disconnect aborts websockets the TV does not close in time."""
+    monkeypatch.setattr(webos_client, "CLOSE_TIMEOUT", 0.1)
+    fake_tv.answer_close = False
+    assert await client.connect()
+    main_ws = client.connection
+    input_ws = client.input_connection
+    assert main_ws is not None
+    assert input_ws is not None
+
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    await client.disconnect()
+
+    # Bounded by CLOSE_TIMEOUT, not the 10s aiohttp close timeout
+    assert loop.time() - start < 1
+    assert main_ws.closed
+    assert input_ws.closed
+    assert main_ws.close_code == aiohttp.WSCloseCode.ABNORMAL_CLOSURE
+    assert input_ws.close_code == aiohttp.WSCloseCode.ABNORMAL_CLOSURE
+    assert not client.is_connected()
+
+
+async def start_closing(
+    client: WebOsClient, fake_tv: FakeTv, closed_by: str
+) -> asyncio.Task[None] | None:
+    """Close a connection the TV holds open, return the disconnect task if any.
+
+    The TV does not answer the client's CLOSE, so the client stays closing
+    until the close timeout.
+    """
+    assert fake_tv.main_ws is not None
+    closing = asyncio.Event()
+    close_websockets = client._close_websockets
+
+    async def signal_and_close(*web_sockets: aiohttp.ClientWebSocketResponse) -> None:
+        closing.set()
+        await close_websockets(*web_sockets)
+
+    disconnect = None
+    with patch.object(client, "_close_websockets", signal_and_close):
+        if closed_by == "client":
+            disconnect = asyncio.create_task(client.disconnect())
+        else:
+            # The client answers the TV's CLOSE on the main websocket and
+            # holds on the input websocket the TV does not close
+            await asyncio.wait_for(fake_tv.main_ws.close(), 1)
+        await asyncio.wait_for(closing.wait(), 1)
+
+    assert client.connection is None
+    assert client.connect_task_active()
+    return disconnect
+
+
+async def test_cancelled_disconnect_caller(
+    client: WebOsClient, fake_tv: FakeTv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test cancelling the disconnect caller raises CancelledError in it.
+
+    The connection keeps closing in the background.
+    """
+    monkeypatch.setattr(webos_client, "CLOSE_TIMEOUT", 0.2)
+    fake_tv.answer_close = False
+    assert await client.connect()
+
+    disconnect = await start_closing(client, fake_tv, "client")
+    assert disconnect is not None
+    disconnect.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await disconnect
+    assert disconnect.cancelled()
+
+    assert client.connect_task is not None
+    assert client.connect_task_active()
+    await asyncio.wait({client.connect_task}, timeout=1)
+    assert not client.connect_task_active()
+
+
+async def test_disconnect_while_tv_closes(
+    client: WebOsClient, fake_tv: FakeTv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test disconnect waits for a connection the TV is closing."""
+    monkeypatch.setattr(webos_client, "CLOSE_TIMEOUT", 0.2)
+    fake_tv.answer_close = False
+    assert await client.connect()
+    await start_closing(client, fake_tv, "tv")
+    task = client.connect_task
+    assert task is not None
+
+    await asyncio.wait_for(client.disconnect(), 1)
+
+    # The closing connection finishes instead of being cancelled
+    assert task.done()
+    assert not task.cancelled()
+
+
+@pytest.mark.parametrize("closed_by", ["client", "tv"])
+async def test_closing_connection_reports_not_connected(
+    client: WebOsClient,
+    fake_tv: FakeTv,
+    monkeypatch: pytest.MonkeyPatch,
+    closed_by: str,
+) -> None:
+    """Test a closing connection is not connected and rejects commands."""
+    monkeypatch.setattr(webos_client, "CLOSE_TIMEOUT", 0.2)
+    fake_tv.answer_close = False
+    assert await client.connect()
+
+    disconnect = await start_closing(client, fake_tv, closed_by)
+
+    assert not client.is_connected()
+    with pytest.raises(WebOsTvCommandError, match="Not connected"):
+        await client.get_services()
+    with pytest.raises(WebOsTvCommandError, match="Not connected"):
+        await client.button("HOME")
+
+    assert client.connect_task is not None
+    # Cancelled when the client disconnects, wait for it without its result
+    await asyncio.wait({client.connect_task}, timeout=1)
+    assert client.connect_task.done()
+    if disconnect is not None:
+        await disconnect
+
+
+@pytest.mark.parametrize("closed_by", ["client", "tv"])
+async def test_connect_while_closing_reconnects(
+    client: WebOsClient,
+    fake_tv: FakeTv,
+    monkeypatch: pytest.MonkeyPatch,
+    closed_by: str,
+) -> None:
+    """Test connecting while the connection closes waits and connects again.
+
+    Concurrent callers share the new connection attempt.
+    """
+    monkeypatch.setattr(webos_client, "CLOSE_TIMEOUT", 0.2)
+    fake_tv.answer_close = False
+    assert await client.connect()
+    old_task = client.connect_task
+
+    disconnect = await start_closing(client, fake_tv, closed_by)
+    fake_tv.answer_close = True
+
+    connects = asyncio.gather(client.connect(), client.connect())
+    assert await asyncio.wait_for(connects, 2) == [True, True]
+    if disconnect is not None:
+        await disconnect
+
+    assert client.connect_task is not old_task
+    assert client.is_connected()
+    assert [msg["type"] for msg in fake_tv.received].count("hello") == 2
+
+
+@pytest.mark.parametrize(
+    ("connection", "send", "method"),
+    [
+        ("connection", "send_json", "get_services"),
+        ("input_connection", "send_str", "click"),
+    ],
+)
+@pytest.mark.parametrize(
+    "error",
+    [
+        aiohttp.ClientConnectionResetError("Cannot write to closing transport"),
+        ConnectionResetError("Connection lost"),
+    ],
+)
+async def test_send_error_raises_command_error(
+    connected_client: WebOsClient,
+    connection: str,
+    send: str,
+    method: str,
+    error: Exception,
+) -> None:
+    """Test a send failing on a connection the TV closed raises a command error."""
+    with (
+        patch.object(getattr(connected_client, connection), send, side_effect=error),
+        pytest.raises(WebOsTvCommandError, match="Failed to send") as exc_info,
+    ):
+        await getattr(connected_client, method)()
+
+    assert exc_info.value.__cause__ is error
 
 
 async def test_disconnect_when_not_connected(client: WebOsClient) -> None:
@@ -560,18 +1027,68 @@ async def test_disconnect_while_connecting(
     assert not client.is_connected()
 
 
-async def test_pending_request_cancelled_on_disconnect(
-    connected_client: WebOsClient, fake_tv: FakeTv
+@pytest.mark.parametrize("closed_by", ["client", "tv"])
+async def test_pending_request_fails_on_close(
+    connected_client: WebOsClient, fake_tv: FakeTv, closed_by: str
 ) -> None:
-    """Test a request waiting for a response is cancelled when disconnected."""
+    """Test a request waiting for a response fails when the connection closes.
+
+    The request raises a command error, not CancelledError, the caller was
+    not cancelled.
+    """
     fake_tv.responses.pop(ep.GET_SERVICES, None)
     request = asyncio.create_task(connected_client.get_services())
     await fake_tv.wait_for_message("request", ep.GET_SERVICES)
 
-    await connected_client.disconnect()
+    if closed_by == "client":
+        await connected_client.disconnect()
+    else:
+        assert fake_tv.main_ws is not None
+        assert connected_client.connect_task is not None
+        await fake_tv.main_ws.close()
+        await asyncio.wait_for(connected_client.connect_task, 1)
 
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(WebOsTvCommandError, match="Connection closed"):
         await request
+    assert not request.cancelled()
+
+
+async def test_request_failing_to_send_on_close(
+    connected_client: WebOsClient,
+) -> None:
+    """Test a request failing to send while closing logs no unhandled error."""
+    assert connected_client.connection is not None
+    sending = asyncio.Event()
+
+    async def send_json(_message: dict[str, Any]) -> None:
+        sending.set()
+        # Fail after the connection closed and failed the pending future
+        await asyncio.sleep(0.1)
+        error = "Cannot write to closing transport"
+        raise ConnectionResetError(error)
+
+    unhandled_exceptions: list[dict[str, Any]] = []
+    loop = asyncio.get_running_loop()
+    orig_handler = loop.get_exception_handler()
+    loop.set_exception_handler(
+        lambda _loop, context: unhandled_exceptions.append(context)
+    )
+    try:
+        with patch.object(connected_client.connection, "send_json", send_json):
+            request = asyncio.create_task(connected_client.get_services())
+            await sending.wait()
+            await connected_client.disconnect()
+            with pytest.raises(WebOsTvCommandError, match="Failed to send"):
+                await request
+        # The request traceback references the future, release it so a never
+        # retrieved exception is logged when the future is garbage collected
+        del request
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(orig_handler)
+
+    assert unhandled_exceptions == []
 
 
 @pytest.mark.usefixtures("fake_tv")
@@ -603,7 +1120,100 @@ async def test_optional_info_not_available(
     assert client.tv_state.sound_output is None
 
 
+@pytest.mark.parametrize(
+    ("message", "log"),
+    [
+        ("not json", "invalid JSON message"),
+        ("[1, 2]", "non-object message"),
+        ('{"id": [1], "type": "response"}', "message with id [1]"),
+    ],
+)
+async def test_malformed_message_ignored(
+    connected_client: WebOsClient,
+    fake_tv: FakeTv,
+    caplog: pytest.LogCaptureFixture,
+    message: str,
+    log: str,
+) -> None:
+    """Test a malformed message is logged and does not drop the connection."""
+    assert fake_tv.main_ws is not None
+    await fake_tv.main_ws.send_str(message)
+
+    await push_and_wait(
+        connected_client,
+        fake_tv,
+        ep.GET_AUDIO_STATUS,
+        {"mute": True},
+        lambda state: state.muted is True,
+    )
+
+    assert connected_client.is_connected()
+    assert log in caplog.text
+
+
+async def test_message_processing_error_logged(
+    connected_client: WebOsClient,
+    fake_tv: FakeTv,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test an error processing a message is logged and keeps the connection."""
+    process_text_message = connected_client._process_text_message
+    calls = 0
+
+    def fail_first(data: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            msg = "boom"
+            raise RuntimeError(msg)
+        process_text_message(data)
+
+    with patch.object(connected_client, "_process_text_message", fail_first):
+        await fake_tv.push(ep.GET_AUDIO_STATUS, {"mute": True})
+        await push_and_wait(
+            connected_client,
+            fake_tv,
+            ep.GET_AUDIO_STATUS,
+            {"mute": False},
+            lambda state: state.muted is False and calls == 2,
+        )
+
+    assert connected_client.is_connected()
+    assert "error processing message" in caplog.text
+    assert "RuntimeError: boom" in caplog.text
+
+
 # State updates
+
+
+async def test_failed_connect_does_not_call_callbacks(
+    client: WebOsClient, fake_tv: FakeTv
+) -> None:
+    """Test a failed connect does not call the state update callbacks.
+
+    It reported no state, a client retrying a TV that is off must not call
+    the callbacks on every attempt.
+    """
+    callback = AsyncMock()
+    await client.register_state_update_callback(callback)
+    fake_tv.hello_type = "error"
+
+    with pytest.raises(WebOsTvConnectionError):
+        await client.connect()
+    await assert_disconnected(client)
+
+    callback.assert_not_awaited()
+
+    # A connection that reported state reports the cleared state on close
+    fake_tv.hello_type = "hello"
+    assert await client.connect()
+    callback.assert_awaited_with(client.tv_state)
+    callback.reset_mock()
+
+    await client.disconnect()
+
+    callback.assert_awaited_once()
+    assert not client.tv_state.is_on
 
 
 async def test_register_callback_when_connected(
@@ -615,6 +1225,37 @@ async def test_register_callback_when_connected(
     await connected_client.register_state_update_callback(callback)
 
     callback.assert_awaited_once_with(connected_client.tv_state)
+
+
+async def test_register_failing_callback_when_connected(
+    connected_client: WebOsClient,
+    fake_tv: FakeTv,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test an error from the initial callback call is logged, not raised."""
+    calls = 0
+
+    async def failing_callback(_state: WebOsTvState) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            msg = "boom"
+            raise RuntimeError(msg)
+
+    await connected_client.register_state_update_callback(failing_callback)
+
+    assert "state update callback" in caplog.text
+    assert "RuntimeError: boom" in caplog.text
+
+    # Still registered, it receives the next update
+    await push_and_wait(
+        connected_client,
+        fake_tv,
+        ep.GET_AUDIO_STATUS,
+        {"mute": True},
+        lambda state: state.muted is True,
+    )
+    assert calls == 2
 
 
 async def test_unregister_and_clear_callbacks(client: WebOsClient) -> None:
@@ -664,6 +1305,73 @@ async def test_failing_callback_does_not_stop_state_updates(
     assert unhandled_exceptions == []
     assert "state update callback" in caplog.text
     assert "RuntimeError: boom" in caplog.text
+
+
+async def test_disconnect_with_hanging_callback(
+    client: WebOsClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a state update callback that never finishes does not block disconnect."""
+    monkeypatch.setattr(webos_client, "CLOSEOUT_TIMEOUT", 0.1)
+    assert await client.connect()
+
+    cancelled = asyncio.Event()
+
+    async def hanging_callback(state: WebOsTvState) -> None:
+        if state.is_on:
+            return
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    await client.register_state_update_callback(hanging_callback)
+
+    await asyncio.wait_for(client.disconnect(), 1)
+
+    assert not client.is_connected()
+    await asyncio.wait_for(cancelled.wait(), 1)
+    assert "did not finish within 0.1s" in caplog.text
+    assert "_call_state_update_callbacks" in caplog.text
+
+
+async def test_callback_awaiting_disconnect(
+    connected_client: WebOsClient,
+    fake_tv: FakeTv,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a state update callback awaiting disconnect() does not deadlock.
+
+    The teardown waits for the callback, which waits for the teardown, until
+    the teardown gives up after the closeout timeout and cancels the callback.
+    """
+    monkeypatch.setattr(webos_client, "CLOSEOUT_TIMEOUT", 0.1)
+    client = connected_client
+    cancelled = asyncio.Event()
+
+    async def disconnect_when_off(state: WebOsTvState) -> None:
+        if not state.is_on:
+            try:
+                await client.disconnect()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    await client.register_state_update_callback(disconnect_when_off)
+    assert fake_tv.main_ws is not None
+    assert client.connect_task is not None
+
+    await fake_tv.main_ws.close()
+    # Cancelled by the callback's disconnect(), wait for it without its result
+    await asyncio.wait({client.connect_task}, timeout=1)
+
+    assert client.connect_task.done()
+    assert not client.is_connected()
+    await asyncio.wait_for(cancelled.wait(), 1)
+    assert "did not finish within 0.1s" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -814,6 +1522,192 @@ async def test_apps_updates(connected_client: WebOsClient, fake_tv: FakeTv) -> N
     assert list(connected_client.tv_state.apps) == ["youtube"]
 
 
+@pytest.mark.parametrize(
+    ("uri", "attribute", "expected"),
+    [
+        (ep.GET_POWER_STATE, "power_state", {}),
+        (ep.GET_CURRENT_APP_INFO, "current_app_id", None),
+        (ep.GET_AUDIO_STATUS, "muted", None),
+        (ep.GET_VOLUME, "volume_status", {}),
+        (ep.GET_APPS, "apps", {}),
+        (ep.GET_INPUTS, "inputs", {}),
+        (ep.GET_SOUND_OUTPUT, "sound_output", None),
+        (ep.GET_MEDIA_FOREGROUND_APP_INFO, "media_state", []),
+    ],
+)
+async def test_subscription_not_found_at_connect(
+    client: WebOsClient,
+    fake_tv: FakeTv,
+    monkeypatch: pytest.MonkeyPatch,
+    uri: str,
+    attribute: str,
+    expected: object,
+) -> None:
+    """Test a state subscription the TV does not support does not fail connect.
+
+    The error is not passed to the callback, a subscription callback that
+    failed on it would leave the subscribe request waiting for its timeout.
+    """
+    monkeypatch.setattr(webos_client, "REQUEST_TIMEOUT", 1)
+    fake_tv.responses[uri] = None
+
+    async with asyncio.timeout(0.5):
+        assert await client.connect()
+
+    assert getattr(client.tv_state, attribute) == expected
+
+
+async def test_subscription_error_update_ignored(
+    connected_client: WebOsClient, fake_tv: FakeTv
+) -> None:
+    """Test an error message on a subscription does not change the state."""
+    assert fake_tv.main_ws is not None
+    await fake_tv.main_ws.send_json(
+        {
+            "type": "error",
+            "id": fake_tv.subscriptions[ep.GET_INPUTS],
+            "error": "500 Application error",
+            "payload": {},
+        }
+    )
+    await push_and_wait(
+        connected_client,
+        fake_tv,
+        ep.GET_INPUTS,
+        {"devices": [{"appId": "hdmi2"}]},
+        lambda state: "hdmi2" in state.inputs,
+    )
+
+    assert list(connected_client.tv_state.inputs) == ["hdmi2"]
+
+
+async def test_failing_subscription_callback_keeps_handling_updates(
+    connected_client: WebOsClient,
+    fake_tv: FakeTv,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a failing subscription callback is logged and updates continue."""
+    uid = fake_tv.subscriptions[ep.GET_APPS]
+    # Removing an unknown app fails in set_apps_state
+    await fake_tv.push(ep.GET_APPS, {"change": "removed", "id": "unknown"})
+    await push_and_wait(
+        connected_client,
+        fake_tv,
+        ep.GET_APPS,
+        {"change": "added", "id": "youtube", "title": "YouTube"},
+        lambda state: "youtube" in state.apps,
+    )
+
+    assert not connected_client.callback_tasks[uid].done()
+    assert "subscription callback" in caplog.text
+    assert "KeyError: 'unknown'" in caplog.text
+
+
+async def test_subscribe_slow_callback(
+    connected_client: WebOsClient,
+    fake_tv: FakeTv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test a callback slower than the request timeout does not time out.
+
+    The request timeout covers the TV's response only, subscribe still
+    returns after the callback processed the first update.
+    """
+    monkeypatch.setattr(webos_client, "REQUEST_TIMEOUT", 0.1)
+    fake_tv.responses[ep.GET_SERVICES] = {"services": [], "returnValue": True}
+    processed = asyncio.Event()
+
+    async def slow_callback(_payload: dict[str, Any]) -> None:
+        await asyncio.sleep(0.3)
+        processed.set()
+
+    response = await connected_client.subscribe(slow_callback, ep.GET_SERVICES)
+
+    assert response == {"services": [], "returnValue": True}
+    assert processed.is_set()
+
+
+async def test_connect_slow_state_callback(
+    client: WebOsClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test a state callback slower than the request timeout does not fail connect.
+
+    The current app callback can take long, it subscribes to the channels
+    and the current channel when Live TV runs.
+    """
+    monkeypatch.setattr(webos_client, "REQUEST_TIMEOUT", 0.1)
+    set_current_app_state = client.set_current_app_state
+
+    async def slow_set_current_app_state(app_id: str) -> None:
+        await asyncio.sleep(0.3)
+        await set_current_app_state(app_id)
+
+    monkeypatch.setattr(client, "set_current_app_state", slow_set_current_app_state)
+
+    assert await client.connect()
+
+    assert client.tv_state.current_app_id == "com.webos.app.hdmi1"
+
+
+async def test_subscribe_replaces_subscription(
+    connected_client: WebOsClient, fake_tv: FakeTv
+) -> None:
+    """Test subscribing to a subscribed uri replaces the subscription."""
+    client = connected_client
+    fake_tv.responses[ep.GET_SERVICES] = {"services": [], "returnValue": True}
+    first: list[dict[str, Any]] = []
+    second: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    async def first_callback(payload: dict[str, Any]) -> None:
+        first.append(payload)
+
+    async def second_callback(payload: dict[str, Any]) -> None:
+        second.put_nowait(payload)
+
+    await client.subscribe(first_callback, ep.GET_SERVICES)
+    first_uid = client._subscriptions[ep.GET_SERVICES]
+    first_task = client.callback_tasks[first_uid]
+
+    await client.subscribe(second_callback, ep.GET_SERVICES)
+
+    assert first_task.done()
+    assert first_uid not in client.callback_tasks
+    assert first_uid not in client.callback_queues
+    assert {"type": "unsubscribe", "id": first_uid} in [
+        {"type": msg["type"], "id": msg["id"]}
+        for msg in fake_tv.received
+        if msg["type"] == "unsubscribe"
+    ]
+
+    await asyncio.wait_for(second.get(), 1)
+    await fake_tv.push(ep.GET_SERVICES, {"services": ["new"]})
+    assert (await asyncio.wait_for(second.get(), 1))["services"] == ["new"]
+    assert len(first) == 1
+
+
+async def test_subscribe_closed_before_first_update_processed(
+    connected_client: WebOsClient, fake_tv: FakeTv
+) -> None:
+    """Test subscribe fails when the connection closes during the first update."""
+    fake_tv.responses[ep.GET_SERVICES] = {"services": [], "returnValue": True}
+    processing = asyncio.Event()
+
+    async def hanging_callback(_payload: dict[str, Any]) -> None:
+        processing.set()
+        await asyncio.Event().wait()
+
+    subscribe = asyncio.create_task(
+        connected_client.subscribe(hanging_callback, ep.GET_SERVICES)
+    )
+    await asyncio.wait_for(processing.wait(), 1)
+
+    await connected_client.disconnect()
+
+    with pytest.raises(WebOsTvCommandError, match="closed"):
+        await asyncio.wait_for(subscribe, 1)
+    assert ep.GET_SERVICES not in connected_client._subscriptions
+
+
 async def test_live_tv_channel_subscriptions(
     connected_client: WebOsClient, fake_tv: FakeTv
 ) -> None:
@@ -859,6 +1753,96 @@ async def test_live_tv_channel_subscriptions(
         f"ssap://{ep.GET_CURRENT_CHANNEL}",
         f"ssap://{ep.GET_CHANNEL_INFO}",
     ]
+
+
+async def test_leaving_live_tv_unsubscribes_channel(
+    connected_client: WebOsClient, fake_tv: FakeTv
+) -> None:
+    """Test leaving Live TV unsubscribes the current channel and info.
+
+    A channel update the TV sends after leaving Live TV must not set a stale
+    channel.
+    """
+    with patch("aiowebostv.webos_client.asyncio.sleep"):
+        await push_and_wait(
+            connected_client,
+            fake_tv,
+            ep.GET_CURRENT_APP_INFO,
+            {"appId": "com.webos.app.livetv"},
+            lambda state: state.channel_info is not None,
+        )
+    await push_and_wait(
+        connected_client,
+        fake_tv,
+        ep.GET_CURRENT_APP_INFO,
+        {"appId": "com.webos.app.hdmi1"},
+        lambda state: state.current_channel is None and state.channel_info is None,
+    )
+
+    assert ep.GET_CURRENT_CHANNEL not in connected_client._subscriptions
+    assert ep.GET_CHANNEL_INFO not in connected_client._subscriptions
+
+    # A late update on the old subscription is ignored, the mute update after
+    # it signals that both were handled
+    await fake_tv.push(ep.GET_CURRENT_CHANNEL, {"channelId": "2"})
+    await push_and_wait(
+        connected_client,
+        fake_tv,
+        ep.GET_AUDIO_STATUS,
+        {"mute": True},
+        lambda state: state.muted is True,
+    )
+
+    assert connected_client.tv_state.current_channel is None
+    assert connected_client.tv_state.channel_info is None
+
+
+async def test_repeated_live_tv_update_keeps_channel(
+    client: WebOsClient, fake_tv: FakeTv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test a repeated Live TV app update keeps the channel subscriptions."""
+    handled: asyncio.Queue[str] = asyncio.Queue()
+    set_current_app_state = client.set_current_app_state
+
+    async def signal_set_current_app_state(app_id: str) -> None:
+        await set_current_app_state(app_id)
+        handled.put_nowait(app_id)
+
+    monkeypatch.setattr(client, "set_current_app_state", signal_set_current_app_state)
+    assert await client.connect()
+    assert await asyncio.wait_for(handled.get(), 1) == "com.webos.app.hdmi1"
+
+    with patch("aiowebostv.webos_client.asyncio.sleep"):
+        for _ in range(2):
+            await fake_tv.push(
+                ep.GET_CURRENT_APP_INFO, {"appId": "com.webos.app.livetv"}
+            )
+            assert await asyncio.wait_for(handled.get(), 1) == "com.webos.app.livetv"
+            assert client.tv_state.current_channel is not None
+            assert client.tv_state.channel_info is not None
+
+    assert not any(msg["type"] == "unsubscribe" for msg in fake_tv.received)
+
+
+async def test_unsubscribe_send_failure_deletes_handler(
+    connected_client: WebOsClient,
+) -> None:
+    """Test unsubscribe deletes the handler when the command fails to send."""
+    assert ep.GET_POWER_STATE in connected_client._subscriptions
+    uid = connected_client._subscriptions[ep.GET_POWER_STATE]
+
+    with (
+        patch.object(
+            connected_client,
+            "command",
+            side_effect=WebOsTvCommandError("Failed to send command"),
+        ),
+        pytest.raises(WebOsTvCommandError),
+    ):
+        await connected_client.unsubscribe(ep.GET_POWER_STATE)
+
+    assert ep.GET_POWER_STATE not in connected_client._subscriptions
+    assert uid not in connected_client.callback_tasks
 
 
 CHANNEL_ERROR = {
@@ -923,6 +1907,18 @@ async def test_current_channel_error_update(
         CHANNEL_ERROR,
         lambda state: state.current_channel is None,
     )
+
+    # The next Live TV update replaces the failed subscription
+    with patch("aiowebostv.webos_client.asyncio.sleep"):
+        await push_and_wait(
+            connected_client,
+            fake_tv,
+            ep.GET_CURRENT_APP_INFO,
+            {"appId": "com.webos.app.livetv"},
+            lambda state: state.current_channel is not None,
+        )
+
+    await fake_tv.wait_for_message("unsubscribe", ep.GET_CURRENT_CHANNEL)
 
 
 # Requests
@@ -1296,6 +2292,338 @@ async def test_power_off(
     assert (f"ssap://{ep.POWER_OFF}" in fake_tv.received_uris()) is sent
 
 
+@pytest.mark.parametrize(
+    ("mac", "expected"),
+    [
+        ("AA:BB:CC:00:00:01", "aa:bb:cc:00:00:01"),
+        ("aa-bb-cc-00-00-01", "aa:bb:cc:00:00:01"),
+        ("AABB.CC00.0001", "aa:bb:cc:00:00:01"),
+        ("AABBCC000001", "aa:bb:cc:00:00:01"),
+        ("", None),
+        ("not-a-mac", None),
+        ("GG:BB:CC:00:00:01", None),
+        ("AA:BB:CC:00:00:01/AA:BB:CC:00:00:02", None),
+    ],
+)
+async def test_normalize_mac(mac: str, expected: str | None) -> None:
+    """Test normalizing MAC addresses."""
+    assert webos_client.normalize_mac(mac) == expected
+
+
+@pytest.mark.parametrize(
+    ("connection", "expected"),
+    [
+        (
+            {
+                "wiredInfo": {"macAddress": "AA:BB:CC:00:00:01"},
+                "wifiInfo": {"macAddress": "AA:BB:CC:00:00:02"},
+                "p2pInfo": {"macAddress": "AA:BB:CC:00:00:03"},
+            },
+            {"wired": "aa:bb:cc:00:00:01", "wifi": "aa:bb:cc:00:00:02"},
+        ),
+        (
+            {"wifiInfo": {"macAddress": "AA:BB:CC:00:00:02"}},
+            {"wifi": "aa:bb:cc:00:00:02"},
+        ),
+        # p2pInfo is the Wi-Fi Direct MAC address and can't wake the TV
+        ({"p2pInfo": {"macAddress": "AA:BB:CC:00:00:03"}}, {}),
+        # webOS 2.0 has no connection info service
+        ({}, {}),
+        ({"wiredInfo": {}, "wifiInfo": {"macAddress": ""}}, {}),
+        ({"wiredInfo": {"macAddress": "invalid"}, "wifiInfo": None}, {}),
+        ({"wiredInfo": {"macAddress": None}, "wifiInfo": "invalid"}, {}),
+    ],
+)
+async def test_parse_mac_addresses(
+    connection: dict[str, Any], expected: dict[str, str]
+) -> None:
+    """Test MAC addresses are read from the connection info."""
+    assert webos_client.parse_mac_addresses(connection) == expected
+
+
+async def test_mac_addresses_copy(connected_client: WebOsClient) -> None:
+    """Test changing the returned MAC addresses does not change the client."""
+    connected_client.mac_addresses.clear()
+
+    assert connected_client.mac_addresses
+
+
+class WolReceiver(asyncio.DatagramProtocol):
+    """Receive Wake-on-LAN packets."""
+
+    def __init__(self) -> None:
+        """Initialize the receiver."""
+        self.port = 0
+        self.packets: asyncio.Queue[bytes] = asyncio.Queue()
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:  # noqa: ARG002
+        """Store a received packet."""
+        self.packets.put_nowait(data)
+
+    async def received(self, count: int) -> list[bytes]:
+        """Return the received packets, asserting the exact count."""
+        async with asyncio.timeout(1):
+            packets = [await self.packets.get() for _ in range(count)]
+        await asyncio.sleep(0.05)
+        assert self.packets.empty()
+        return packets
+
+
+@pytest_asyncio.fixture
+async def wol(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[WolReceiver]:
+    """Receive Wake-on-LAN packets sent to HOST without delay between rounds."""
+    monkeypatch.setattr(webos_client, "WOL_PACKET_INTERVAL", 0)
+    transport, receiver = await asyncio.get_running_loop().create_datagram_endpoint(
+        WolReceiver, local_addr=(HOST, 0)
+    )
+    receiver.port = transport.get_extra_info("sockname")[1]
+    yield receiver
+    transport.close()
+
+
+def packets_for(*macs: str) -> list[bytes]:
+    """Return the expected magic packets for all rounds."""
+    return [create_magic_packet(mac) for mac in macs] * webos_client.WOL_PACKET_COUNT
+
+
+async def test_turn_on_when_on(
+    connected_client: WebOsClient, fake_tv: FakeTv, wol: WolReceiver
+) -> None:
+    """Test turning on a TV that is already on does nothing."""
+    await connected_client.turn_on(broadcast_address=HOST, port=wol.port)
+
+    assert f"ssap://{ep.POWER_ON}" not in fake_tv.received_uris()
+    assert await wol.received(0) == []
+
+
+async def test_turn_on_standby(
+    connected_client: WebOsClient, fake_tv: FakeTv, wol: WolReceiver
+) -> None:
+    """Test a connected TV in standby is turned on with Wake-on-LAN.
+
+    Newer TVs don't support the turn on request (404).
+    """
+    await push_and_wait(
+        connected_client,
+        fake_tv,
+        ep.GET_POWER_STATE,
+        {"state": "Active Standby"},
+        lambda state: not state.is_on,
+    )
+
+    await connected_client.turn_on(broadcast_address=HOST, port=wol.port)
+
+    assert f"ssap://{ep.POWER_ON}" not in fake_tv.received_uris()
+    assert await wol.received(6) == packets_for(WIRED_MAC, WIFI_MAC)
+
+
+@pytest.mark.usefixtures("fake_tv")
+async def test_turn_on_mac_addresses(wol: WolReceiver) -> None:
+    """Test turning on a disconnected TV with given MAC addresses."""
+    client = WebOsClient(HOST, CLIENT_KEY)
+
+    await client.turn_on(
+        # The same MAC address in another format is sent once
+        [WIRED_MAC, WIRED_MAC.lower().replace(":", "-"), WIFI_MAC],
+        broadcast_address=HOST,
+        port=wol.port,
+    )
+
+    assert await wol.received(6) == packets_for(WIRED_MAC, WIFI_MAC)
+
+
+async def test_turn_on_last_mac_addresses(
+    client: WebOsClient, fake_tv: FakeTv, wol: WolReceiver
+) -> None:
+    """Test the MAC addresses are remembered when reconnecting fails."""
+    assert await client.connect()
+    await client.disconnect()
+    fake_tv.booting = True
+
+    with pytest.raises(WebOsTvRegistrationError):
+        await client.connect()
+
+    await assert_disconnected(client)
+    assert client.tv_info.connection == {}
+    assert client.mac_addresses == {
+        "wired": WIRED_MAC.lower(),
+        "wifi": WIFI_MAC.lower(),
+    }
+
+    await client.turn_on(broadcast_address=HOST, port=wol.port)
+
+    # The p2p (Wi-Fi Direct) MAC address is not used
+    assert await wol.received(6) == packets_for(WIRED_MAC, WIFI_MAC)
+
+
+async def test_turn_on_given_mac_addresses_preferred(
+    client: WebOsClient, wol: WolReceiver
+) -> None:
+    """Test given MAC addresses are used over the remembered ones."""
+    assert await client.connect()
+    await client.disconnect()
+
+    await client.turn_on(["AA:BB:CC:00:00:09"], broadcast_address=HOST, port=wol.port)
+
+    assert await wol.received(3) == packets_for("AA:BB:CC:00:00:09")
+
+
+async def test_turn_on_no_mac_address(client: WebOsClient, fake_tv: FakeTv) -> None:
+    """Test turning on fails when the TV never reported a MAC address."""
+    # webOS 2.0 has no connection info service
+    fake_tv.responses[ep.GET_CONNECTION_INFO] = None
+    assert await client.connect()
+    assert client.mac_addresses == {}
+    await push_and_wait(
+        client,
+        fake_tv,
+        ep.GET_POWER_STATE,
+        {"state": "Active Standby"},
+        lambda state: not state.is_on,
+    )
+
+    # Connected in standby, no turn on request is sent
+    with pytest.raises(WebOsTvWakeError):
+        await client.turn_on()
+    assert f"ssap://{ep.POWER_ON}" not in fake_tv.received_uris()
+
+    await client.disconnect()
+    with pytest.raises(WebOsTvWakeError):
+        await client.turn_on()
+
+    with pytest.raises(WebOsTvWakeError):
+        await client.turn_on([])
+
+
+@pytest.mark.usefixtures("fake_tv")
+async def test_turn_on_invalid_mac_address() -> None:
+    """Test turning on with an invalid MAC address."""
+    client = WebOsClient(HOST, CLIENT_KEY)
+
+    with pytest.raises(ValueError, match="Invalid MAC address: invalid"):
+        await client.turn_on([WIRED_MAC, "invalid"])
+
+
+async def test_create_wake_socket() -> None:
+    """Test the Wake-on-LAN socket is non-blocking and can broadcast."""
+    with webos_client._create_wake_socket() as sock:
+        assert not sock.getblocking()
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST)
+
+
+@pytest.mark.parametrize("failing", ["socket", "setsockopt"])
+@pytest.mark.usefixtures("fake_tv")
+async def test_turn_on_socket_error(failing: str) -> None:
+    """Test failing to create the socket raises a wake error."""
+    client = WebOsClient(HOST, CLIENT_KEY)
+    error = PermissionError("Operation not permitted")
+    sock = MagicMock()
+    socket_cls = MagicMock(return_value=sock)
+    if failing == "socket":
+        socket_cls.side_effect = error
+    else:
+        sock.setsockopt.side_effect = error
+
+    with (
+        patch.object(webos_client.socket, "socket", socket_cls),
+        pytest.raises(WebOsTvWakeError, match="Operation not permitted") as exc_info,
+    ):
+        await client.turn_on([WIRED_MAC])
+
+    assert exc_info.value.__cause__ is error
+    if failing == "setsockopt":
+        sock.close.assert_called_once()
+
+
+@pytest.mark.usefixtures("fake_tv")
+async def test_turn_on_all_packets_failed() -> None:
+    """Test a wake error when every packet fails to send."""
+    client = WebOsClient(HOST, CLIENT_KEY)
+    sock = MagicMock()
+    error = OSError("No route to host")
+    sock.sendto.side_effect = error
+
+    with (
+        patch.object(webos_client, "_create_wake_socket", return_value=sock),
+        patch.object(webos_client.asyncio, "sleep", AsyncMock()),
+        pytest.raises(WebOsTvWakeError, match="No route to host") as exc_info,
+    ):
+        await client.turn_on([WIRED_MAC, WIFI_MAC])
+
+    assert exc_info.value.__cause__ is error
+    assert sock.sendto.call_count == 2 * webos_client.WOL_PACKET_COUNT
+    sock.close.assert_called_once()
+
+
+@pytest.mark.usefixtures("fake_tv")
+async def test_turn_on_some_packets_failed(caplog: pytest.LogCaptureFixture) -> None:
+    """Test no error when some packets were sent, they may wake the TV."""
+    caplog.set_level(logging.DEBUG)
+    client = WebOsClient(HOST, CLIENT_KEY)
+    sock = MagicMock()
+    sock.sendto.side_effect = [
+        BlockingIOError("Resource temporarily unavailable"),
+        *[None] * (webos_client.WOL_PACKET_COUNT - 1),
+    ]
+
+    with (
+        patch.object(webos_client, "_create_wake_socket", return_value=sock),
+        patch.object(webos_client.asyncio, "sleep", AsyncMock()),
+    ):
+        await client.turn_on([WIRED_MAC])
+
+    assert sock.sendto.call_count == webos_client.WOL_PACKET_COUNT
+    assert (
+        f"1 of {webos_client.WOL_PACKET_COUNT} Wake-on-LAN packets failed: "
+        "Resource temporarily unavailable"
+    ) in caplog.text
+
+
+@pytest.mark.usefixtures("fake_tv")
+async def test_turn_on_packet_rounds() -> None:
+    """Test the packet rounds are spaced and the socket is closed."""
+    client = WebOsClient(HOST, CLIENT_KEY)
+    sock = MagicMock()
+
+    with (
+        patch.object(webos_client, "_create_wake_socket", return_value=sock),
+        patch.object(webos_client.asyncio, "sleep", AsyncMock()) as sleep,
+    ):
+        await client.turn_on([WIRED_MAC, WIFI_MAC])
+
+    assert sleep.await_count == webos_client.WOL_PACKET_COUNT - 1
+    sleep.assert_awaited_with(webos_client.WOL_PACKET_INTERVAL)
+    assert [c.args for c in sock.sendto.call_args_list] == [
+        (packet, ("255.255.255.255", 9)) for packet in packets_for(WIRED_MAC, WIFI_MAC)
+    ]
+    sock.close.assert_called_once()
+
+
+@pytest.mark.usefixtures("fake_tv")
+async def test_turn_on_cancelled_closes_socket() -> None:
+    """Test cancelling between packet rounds closes the socket."""
+    client = WebOsClient(HOST, CLIENT_KEY)
+    sock = MagicMock()
+    sleeping = asyncio.Event()
+
+    async def sleep(_delay: float) -> None:
+        sleeping.set()
+        await asyncio.Event().wait()
+
+    with (
+        patch.object(webos_client, "_create_wake_socket", return_value=sock),
+        patch.object(webos_client.asyncio, "sleep", sleep),
+    ):
+        task = asyncio.create_task(client.turn_on([WIRED_MAC]))
+        await sleeping.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    sock.sendto.assert_called_once()
+    sock.close.assert_called_once()
+
+
 async def test_volume_step_delay(
     connected_client: WebOsClient, fake_tv: FakeTv
 ) -> None:
@@ -1466,8 +2794,10 @@ async def test_multiple_subscribe_failures_retrieve_all_task_exceptions(
         lambda _loop, context: unhandled_exceptions.append(context)
     )
     try:
-        with pytest.raises(WebOsTvCommandTimeoutError):
+        with pytest.raises(WebOsTvConnectionError) as exc_info:
             await client.connect()
+        assert isinstance(exc_info.value.__cause__, WebOsTvCommandTimeoutError)
+        del exc_info
         await assert_disconnected(client)
         # connect_result holds the raised exception, whose traceback references
         # the subscribe tasks; drop it so unretrieved exceptions get collected.

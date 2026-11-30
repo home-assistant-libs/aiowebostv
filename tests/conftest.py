@@ -21,13 +21,24 @@ APPLICATION_ERROR = "500 Application error"
 
 BOOT_ERROR = "400 prevent registering your device with TV"
 
+# Shaped like real getinfo responses, which report uppercase MAC addresses
+WIRED_MAC = "AA:BB:CC:00:00:01"
+WIFI_MAC = "AA:BB:CC:00:00:02"
+P2P_MAC = "AA:BB:CC:00:00:03"
+
 
 def default_responses() -> dict[str, dict[str, Any] | None]:
     """Return default request/subscribe payloads keyed by endpoint uri."""
     return {
         ep.GET_SYSTEM_INFO: {"modelName": "OLED55C1", "returnValue": True},
         ep.GET_SOFTWARE_INFO: {"product_name": "webOSTV 6.0", "returnValue": True},
-        ep.GET_CONNECTION_INFO: {"wifiInfo": {}, "returnValue": True},
+        ep.GET_CONNECTION_INFO: {
+            "subscribed": False,
+            "returnValue": True,
+            "wifiInfo": {"macAddress": WIFI_MAC},
+            "wiredInfo": {"macAddress": WIRED_MAC},
+            "p2pInfo": {"macAddress": P2P_MAC},
+        },
         ep.GET_POWER_STATE: {"state": "Active", "returnValue": True},
         ep.GET_CURRENT_APP_INFO: {"appId": "com.webos.app.hdmi1", "returnValue": True},
         ep.GET_AUDIO_STATUS: {"mute": False, "returnValue": True},
@@ -62,12 +73,19 @@ class FakeTv:
         self.port = 0
         self.hello_type = "hello"
         self.respond_to_hello = True
+        # Raw text sent instead of the hello response, "close" closes instead
+        self.hello_reply: str | None = None
         # "accept", "reject" or "no_key", used when the client key is not valid
         self.pairing = "accept"
+        # Seconds the user takes to answer the pairing prompt
+        self.pairing_delay = 0.0
         # Reject a signed manifest, like firmware with a blacklisted signature
         self.reject_signed = False
         # Reject every registration, like a TV that is still booting
         self.booting = False
+        # Answer the client's CLOSE, False never replies, like an unreachable TV
+        self.answer_close = True
+        self.release_close = asyncio.Event()
         # uri -> payload; None responds with a 404 error, a payload
         # with an errorCode with an application error, missing uri
         # never responds
@@ -114,7 +132,7 @@ class FakeTv:
 
     async def _main_handler(self, request: web.Request) -> web.WebSocketResponse:
         """Handle the main websocket."""
-        ws = web.WebSocketResponse()
+        ws = web.WebSocketResponse(autoclose=self.answer_close)
         await ws.prepare(request)
         self.main_ws = ws
         async for msg in ws:
@@ -124,6 +142,7 @@ class FakeTv:
             self.received.append(data)
             self._message_received.set()
             await self._handle_message(ws, data)
+        await self._hold_close()
         return ws
 
     async def _handle_message(
@@ -131,7 +150,11 @@ class FakeTv:
     ) -> None:
         """Respond to a message from the client."""
         if data["type"] == "hello":
-            if self.respond_to_hello:
+            if self.hello_reply == "close":
+                await ws.close()
+            elif self.hello_reply is not None:
+                await ws.send_str(self.hello_reply)
+            elif self.respond_to_hello:
                 await ws.send_json(
                     {"type": self.hello_type, "id": "hello", "payload": {"x": 1}}
                 )
@@ -183,6 +206,7 @@ class FakeTv:
         await ws.send_json(
             {"type": "response", "id": msg_id, "payload": {"pairingType": "PROMPT"}}
         )
+        await asyncio.sleep(self.pairing_delay)
         if self.pairing == "accept":
             await ws.send_json(
                 {
@@ -244,14 +268,20 @@ class FakeTv:
 
     async def _input_handler(self, request: web.Request) -> web.WebSocketResponse:
         """Handle the input websocket."""
-        ws = web.WebSocketResponse()
+        ws = web.WebSocketResponse(autoclose=self.answer_close)
         await ws.prepare(request)
         self.input_ws = ws
         async for msg in ws:
             if msg.type is not WSMsgType.TEXT:
                 break
             self.input_received.put_nowait(msg.data)
+        await self._hold_close()
         return ws
+
+    async def _hold_close(self) -> None:
+        """Keep the connection open without a CLOSE reply, if configured."""
+        if not self.answer_close:
+            await self.release_close.wait()
 
 
 @pytest_asyncio.fixture
@@ -267,6 +297,7 @@ async def fake_tv(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[FakeTv]:
     # handshake and the client falls back to ws://
     monkeypatch.setattr(webos_client, "WSS_PORT", server.port)
     yield tv
+    tv.release_close.set()
     await server.close()
 
 
