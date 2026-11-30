@@ -567,37 +567,13 @@ class WebOsClient:
         self.tv_state.power_state = payload
         self.tv_state.is_on = self._is_tv_on()
         self.tv_state.is_screen_on = self._is_screen_on()
-        await self.do_state_update_callbacks()
-        if self.tv_state.screen_state_reported is None:
-            await self._detect_screen_state_support()
-
-    async def _detect_screen_state_support(self) -> None:
-        """Detect whether the TV reports a screen off power state."""
-        power_state = self.tv_state.power_state
-        if power_state.get("state") == "Screen Off":
+        if self.tv_state.power_state.get("state") == "Screen Off":
+            # only a TV that reports the screen state says so, otherwise
+            # the first set_screen_state finds out: no read-only request
+            # tells the TVs apart, and webOS 4.0 has tvpower turnOnScreen
+            # but answers 404 for turnOffScreen
             self.tv_state.screen_state_reported = True
-        elif power_state.get("state") == "Active" and "processing" not in power_state:
-            self.tv_state.screen_state_reported = await self._has_screen_service()
-        else:
-            # probe only once the power state has settled
-            return
         await self.do_state_update_callbacks()
-
-    async def _has_screen_service(self) -> bool | None:
-        """Return if the tvpower screen service exists, None if unknown."""
-        try:
-            # the power state says the screen is on, so this is a no-op
-            await self.request(ep.TURN_ON_SCREEN)
-        except WebOsTvServiceNotFoundError:
-            return False
-        except WebOsTvResponseTypeError:
-            # an error frame still proves the service exists
-            return True
-        except WebOsTvCommandError as err:
-            # the next settled power state probes again
-            _LOGGER.debug("screen state probe(%s) failed: %r", self.host, err)
-            return None
-        return True
 
     async def set_current_app_state(self, app_id: str) -> None:
         """Set current app state variable.
@@ -1053,22 +1029,26 @@ class WebOsClient:
             # the TV refuses to set the screen state it is already in
             if self.tv_state.is_screen_on != on:
                 raise
+            if on:
+                # webOS 4.x tvpower always says the screen is on, also
+                # when tv.power turned it off, only tv.power turns it on
+                with suppress(WebOsTvServiceNotFoundError):
+                    await self._set_legacy_screen_state(on)
+                    return
         self.tv_state.screen_state_reported = True
 
     async def _set_legacy_screen_state(self, on: bool) -> None:  # noqa: FBT001
         """Set screen on or off through the tv.power service."""
-        if on:
-            try:
-                await self.request(ep.TURN_ON_SCREEN_LEGACY, LEGACY_SCREEN_PAYLOAD)
-            except WebOsTvServiceNotFoundError:
-                # a 404 carries no response to read an error code from
+        uri = ep.TURN_ON_SCREEN_LEGACY if on else ep.TURN_OFF_SCREEN_LEGACY
+        try:
+            await self.request(uri, LEGACY_SCREEN_PAYLOAD)
+        except WebOsTvServiceNotFoundError:
+            # a 404 carries no response to read an error code from
+            raise
+        except WebOsTvResponseTypeError as err:
+            # webOS 4.x answers POWER_ERROR_0005 but sets the screen state
+            if err.args[0]["payload"].get("errorCode") != "POWER_ERROR_0005":
                 raise
-            except WebOsTvResponseTypeError as err:
-                # the TV answers POWER_ERROR_0005 but turns the screen on
-                if err.args[0]["payload"].get("errorCode") != "POWER_ERROR_0005":
-                    raise
-        else:
-            await self.request(ep.TURN_OFF_SCREEN_LEGACY, LEGACY_SCREEN_PAYLOAD)
         # tv.power works, so this TV does not report the screen state
         self.tv_state.screen_state_reported = False
         # the TV reports no screen state, so assume the command worked

@@ -32,12 +32,6 @@ from .conftest import BOOT_ERROR, CLIENT_KEY, HOST, NEW_CLIENT_KEY, NOT_FOUND, F
 pytestmark = pytest.mark.asyncio
 
 FULL_PAYLOAD = object()
-# the screen state support probe waits for a settled power state
-UNSETTLED_POWER_STATE = {
-    "state": "Active",
-    "processing": "Screen On",
-    "returnValue": True,
-}
 
 
 async def push_and_wait(
@@ -1082,6 +1076,8 @@ async def test_set_screen_state(
     uri: str | None,
 ) -> None:
     """Test turning the screen on and off only when needed."""
+    # learned from an earlier set_screen_state
+    connected_client.tv_state.screen_state_reported = True
     await push_and_wait(
         connected_client,
         fake_tv,
@@ -1099,13 +1095,27 @@ async def test_set_screen_state(
     assert sent == ([f"ssap://{uri}"] if uri else [])
 
 
+@pytest.mark.parametrize(
+    "off_response",
+    [
+        {"returnValue": True},
+        # webOS 4.0 answers this but does turn the screen off
+        {"errorCode": "POWER_ERROR_0005", "errorText": "UnKnown Error"},
+    ],
+)
 async def test_set_screen_state_legacy_fallback(
-    connected_client: WebOsClient, fake_tv: FakeTv
+    connected_client: WebOsClient,
+    fake_tv: FakeTv,
+    off_response: dict[str, Any],
 ) -> None:
     """Test falling back to the tv.power service when tvpower is missing."""
     fake_tv.responses[ep.TURN_OFF_SCREEN] = None
-    fake_tv.responses[ep.TURN_ON_SCREEN] = None
-    fake_tv.responses[ep.TURN_OFF_SCREEN_LEGACY] = {"returnValue": True}
+    # webOS 4.0 has turnOnScreen, it refuses to turn on a screen that is on
+    fake_tv.responses[ep.TURN_ON_SCREEN] = {
+        "errorCode": "-102",
+        "errorText": "The current state must be 'Screen Off'",
+    }
+    fake_tv.responses[ep.TURN_OFF_SCREEN_LEGACY] = off_response
     fake_tv.responses[ep.TURN_ON_SCREEN_LEGACY] = {
         "errorCode": "POWER_ERROR_0005",
         "errorText": "UnKnown Error",
@@ -1129,90 +1139,65 @@ async def test_set_screen_state_legacy_fallback(
     ]
     assert connected_client.tv_state.is_screen_on is True
     assert connected_client.tv_state.screen_state_reported is False
-
-
-async def test_screen_state_support_probed_on_connect(
-    client: WebOsClient, fake_tv: FakeTv
-) -> None:
-    """Test the TV is probed once for screen state support on connect."""
-    fake_tv.responses[ep.TURN_ON_SCREEN] = None
-    fake_tv.responses[ep.TURN_OFF_SCREEN_LEGACY] = {"returnValue": True}
-
-    assert await client.connect()
-
-    assert f"ssap://{ep.TURN_ON_SCREEN}" in fake_tv.received_uris()
-    assert client.tv_state.screen_state_reported is False
-    request_count = len(fake_tv.received_uris())
-
-    await client.set_screen_state(on=False)
-
-    # the probe already ruled out tvpower, so it is not tried again
-    assert fake_tv.received_uris()[request_count:] == [
-        f"ssap://{ep.TURN_OFF_SCREEN_LEGACY}"
-    ]
+    # the TV's turnOnScreen was never tried
+    assert f"ssap://{ep.TURN_ON_SCREEN}" not in fake_tv.received_uris()
 
 
 @pytest.mark.parametrize(
-    ("power_state", "probe_response", "reported", "probed"),
-    [
-        ({"state": "Active"}, {"returnValue": True}, True, True),
-        ({"state": "Active"}, {"errorCode": "-102"}, True, True),
-        ({"state": "Active"}, None, False, True),
-        ({"state": "Active"}, {"returnValue": False}, None, True),
-        ({"state": "Screen Off"}, None, True, False),
-        ({"state": "Active", "processing": "Screen On"}, None, None, False),
-        ({"state": "Suspend"}, None, None, False),
-    ],
+    ("power_state", "reported"),
+    [("Active", None), ("Screen Off", True), ("Suspend", None)],
 )
-async def test_screen_state_support_detection(
+async def test_screen_state_support_from_power_state(
     client: WebOsClient,
     fake_tv: FakeTv,
-    power_state: dict[str, Any],
-    probe_response: dict[str, Any] | None,
+    power_state: str,
     reported: bool | None,  # noqa: FBT001
-    probed: bool,  # noqa: FBT001
 ) -> None:
-    """Test what the power state tells us about screen state support."""
-    fake_tv.responses[ep.GET_POWER_STATE] = {**power_state, "returnValue": True}
-    fake_tv.responses[ep.TURN_ON_SCREEN] = probe_response
+    """Test only a screen off power state tells the TV reports it."""
+    fake_tv.responses[ep.GET_POWER_STATE] = {
+        "state": power_state,
+        "returnValue": True,
+    }
 
     assert await client.connect()
 
     assert client.tv_state.screen_state_reported is reported
-    assert (f"ssap://{ep.TURN_ON_SCREEN}" in fake_tv.received_uris()) is probed
+    # nothing is sent to find out, it could change the screen
+    assert not [uri for uri in fake_tv.received_uris() if "Screen" in uri]
 
 
-async def test_screen_state_support_probed_when_tv_turns_on(
-    client: WebOsClient, fake_tv: FakeTv
-) -> None:
-    """Test a TV that is off when connecting is probed once it is on."""
-    fake_tv.responses[ep.GET_POWER_STATE] = {"state": "Suspend", "returnValue": True}
-    assert await client.connect()
-    assert client.tv_state.screen_state_reported is None
-
-    await push_and_wait(
-        client,
-        fake_tv,
-        ep.GET_POWER_STATE,
-        {"state": "Active"},
-        lambda state: state.screen_state_reported is True,
-    )
-
-
+@pytest.mark.parametrize(
+    ("legacy_response", "reported"),
+    [
+        # no tv.power, so the screen is on
+        (None, True),
+        # webOS 4.x, the screen may have been off by tv.power
+        ({"errorCode": "POWER_ERROR_0005", "errorText": "UnKnown Error"}, False),
+        ({"returnValue": True}, False),
+    ],
+)
 async def test_set_screen_state_already_set(
-    client: WebOsClient, fake_tv: FakeTv
+    connected_client: WebOsClient,
+    fake_tv: FakeTv,
+    legacy_response: dict[str, Any] | None,
+    reported: bool,  # noqa: FBT001
 ) -> None:
-    """Test the error for a screen that is already on is ignored."""
-    fake_tv.responses[ep.GET_POWER_STATE] = UNSETTLED_POWER_STATE
+    """Test the error for a screen that tvpower says is on."""
     fake_tv.responses[ep.TURN_ON_SCREEN] = {
         "errorCode": "-102",
         "errorText": "The current sub state must be 'screen off'",
     }
-    assert await client.connect()
+    fake_tv.responses[ep.TURN_ON_SCREEN_LEGACY] = legacy_response
+    request_count = len(fake_tv.received_uris())
 
-    await client.set_screen_state(on=True)
+    await connected_client.set_screen_state(on=True)
 
-    assert client.tv_state.screen_state_reported is True
+    assert fake_tv.received_uris()[request_count:] == [
+        f"ssap://{ep.TURN_ON_SCREEN}",
+        f"ssap://{ep.TURN_ON_SCREEN_LEGACY}",
+    ]
+    assert connected_client.tv_state.is_screen_on is True
+    assert connected_client.tv_state.screen_state_reported is reported
 
 
 async def test_set_screen_state_error(
@@ -1267,7 +1252,7 @@ async def test_set_screen_state_without_reported_state(
     ],
 )
 async def test_set_screen_state_legacy_error(
-    client: WebOsClient,
+    connected_client: WebOsClient,
     fake_tv: FakeTv,
     on: bool,  # noqa: FBT001
     uri: str,
@@ -1276,16 +1261,14 @@ async def test_set_screen_state_legacy_error(
     error: type[Exception],
 ) -> None:
     """Test a failing tv.power request is not suppressed."""
-    fake_tv.responses[ep.GET_POWER_STATE] = UNSETTLED_POWER_STATE
     fake_tv.responses[uri] = None
     fake_tv.responses[legacy_uri] = legacy_response
-    assert await client.connect()
 
     with pytest.raises(error):
-        await client.set_screen_state(on)
+        await connected_client.set_screen_state(on)
 
-    assert client.tv_state.is_screen_on is True
-    assert client.tv_state.screen_state_reported is None
+    assert connected_client.tv_state.is_screen_on is True
+    assert connected_client.tv_state.screen_state_reported is None
 
 
 @pytest.mark.parametrize(
