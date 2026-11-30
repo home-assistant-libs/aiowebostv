@@ -63,6 +63,8 @@ WOL_INTERFACES = {"wired": "wiredInfo", "wifi": "wifiInfo"}
 
 # "passive" can leave the TV unable to turn the screen back on
 LEGACY_SCREEN_PAYLOAD = {"standbyMode": "active"}
+# Platform versions below this may lack the tvpower screen service
+LEGACY_SCREEN_OS_VERSION = 5
 
 _LOGGER = logging.getLogger(__package__)
 
@@ -1472,6 +1474,20 @@ class WebOsClient:
         # the TV reports no screen state, so assume the command worked
         self.tv_state.is_screen_on = on
         await self.do_state_update_callbacks()
+
+    @property
+    def screen_state_assumed(self) -> bool:
+        """Return True if the screen state is a guess, not reported by the TV."""
+        if (reported := self.tv_state.screen_state_reported) is not None:
+            # learned from a screen command or a "Screen Off" power state
+            return not reported
+        # unknown until the first screen command, guess from the platform
+        # version, webOS 4.x reports 4.4 (2018) or 4.9 and 4.10 (2019)
+        version = self.tv_info.hello.get("deviceOSReleaseVersion", "")
+        try:
+            return int(version.split(".")[0]) < LEGACY_SCREEN_OS_VERSION
+        except ValueError:
+            return False
 
     # Inputs
     async def get_inputs(self) -> dict[str, Any] | None:

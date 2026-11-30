@@ -2268,6 +2268,59 @@ async def test_set_screen_state_legacy_error(
 
 
 @pytest.mark.parametrize(
+    ("version", "assumed"),
+    [
+        ("4.4.3", True),  # 2018, needs tv.power
+        ("4.10.2", True),  # 2019, compared as a number, not as text
+        ("5.2.0", False),
+        ("11.2.0", False),
+        ("", False),
+        ("unknown", False),
+        (None, False),
+    ],
+)
+async def test_screen_state_assumed_from_version(
+    connected_client: WebOsClient,
+    version: str | None,
+    assumed: bool,  # noqa: FBT001
+) -> None:
+    """Test the platform version is the guess before a screen command."""
+    connected_client.tv_info.hello = (
+        {} if version is None else {"deviceOSReleaseVersion": version}
+    )
+    assert connected_client.tv_state.screen_state_reported is None
+
+    assert connected_client.screen_state_assumed is assumed
+
+
+@pytest.mark.parametrize("version", ["4.10.2", "11.2.0"])
+@pytest.mark.parametrize(
+    ("tvpower_response", "assumed"),
+    [
+        # tvpower works, like a 2019 TV that has it
+        ({"returnValue": True}, False),
+        # no tvpower, tv.power works
+        (None, True),
+    ],
+)
+async def test_screen_state_assumed_learned(
+    connected_client: WebOsClient,
+    fake_tv: FakeTv,
+    version: str,
+    tvpower_response: dict[str, Any] | None,
+    assumed: bool,  # noqa: FBT001
+) -> None:
+    """Test what the TV answers overrides the version guess."""
+    connected_client.tv_info.hello = {"deviceOSReleaseVersion": version}
+    fake_tv.responses[ep.TURN_OFF_SCREEN] = tvpower_response
+    fake_tv.responses[ep.TURN_OFF_SCREEN_LEGACY] = {"returnValue": True}
+
+    await connected_client.set_screen_state(on=False)
+
+    assert connected_client.screen_state_assumed is assumed
+
+
+@pytest.mark.parametrize(
     ("power_state", "sent"), [("Active", True), ("Suspend", False)]
 )
 async def test_power_off(
