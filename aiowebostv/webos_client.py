@@ -66,6 +66,10 @@ LEGACY_SCREEN_PAYLOAD = {"standbyMode": "active"}
 # Platform versions below this may lack the tvpower screen service
 LEGACY_SCREEN_OS_VERSION = 5
 
+# webOS announces a shutdown in "processing" while "state" is still "Active",
+# webOS 3.5 never leaves "Active" before it drops off the network
+POWER_OFF_PROCESSING = ("power off", "active standby", "suspend")
+
 _LOGGER = logging.getLogger(__package__)
 
 
@@ -845,12 +849,18 @@ class WebOsClient:
             # which don't support explicit power state
             return self.tv_state.current_app_id not in [None, ""]
 
-        return self.tv_state.power_state.get("state") not in [
+        if self.tv_state.power_state.get("state") in [
             None,
             "Power Off",
             "Suspend",
             "Active Standby",
-        ]
+        ]:
+            return False
+
+        # match phrases, the TVs send variants such as "Request Power Off Logo"
+        # and "Prepare Active Standby", but "Request Screen Saver" is still on
+        processing = str(self.tv_state.power_state.get("processing", "")).lower()
+        return not any(phrase in processing for phrase in POWER_OFF_PROCESSING)
 
     def _is_screen_on(self) -> bool:
         """Return true if screen is on."""

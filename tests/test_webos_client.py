@@ -1460,17 +1460,73 @@ async def test_subscribe_volume(connected_client: WebOsClient) -> None:
 @pytest.mark.parametrize(
     ("power_state", "is_on", "is_screen_on"),
     [
-        ("Active", True, True),
-        ("Screen Off", True, False),
-        ("Active Standby", False, False),
-        ("Suspend", False, False),
-        ("Power Off", False, False),
+        pytest.param({"state": "Active"}, True, True, id="active"),
+        pytest.param({"state": "Screen Off"}, True, False, id="screen_off"),
+        pytest.param({"state": "Active Standby"}, False, False, id="active_standby"),
+        pytest.param({"state": "Suspend"}, False, False, id="suspend"),
+        pytest.param({"state": "Power Off"}, False, False, id="power_off"),
+        pytest.param(
+            {"state": "Active", "processing": "Request Power Off"},
+            False,
+            False,
+            id="request_power_off",
+        ),
+        pytest.param(
+            {
+                "state": "Active",
+                "processing": "Request Power Off Logo",
+                "onOff": "off",
+            },
+            False,
+            False,
+            id="request_power_off_logo",
+        ),
+        pytest.param(
+            {"state": "Active", "processing": "Request Active Standby"},
+            False,
+            False,
+            id="request_active_standby",
+        ),
+        pytest.param(
+            {
+                "state": "Active",
+                "processing": "Prepare Active Standby",
+                "onOff": "off",
+            },
+            False,
+            False,
+            id="prepare_active_standby",
+        ),
+        pytest.param(
+            {"state": "Active", "processing": "Request Suspend"},
+            False,
+            False,
+            id="request_suspend",
+        ),
+        pytest.param(
+            {"state": "Active", "processing": "Prepare Suspend"},
+            False,
+            False,
+            id="prepare_suspend",
+        ),
+        pytest.param(
+            {"state": "Active", "processing": "Request Screen Saver"},
+            True,
+            True,
+            id="request_screen_saver",
+        ),
+        pytest.param(
+            {"state": "Active", "processing": "Screen On"},
+            True,
+            True,
+            id="screen_on",
+        ),
     ],
 )
 async def test_power_state_updates(
     connected_client: WebOsClient,
     fake_tv: FakeTv,
-    power_state: str,
+    power_state: dict[str, str],
     is_on: bool,  # noqa: FBT001
     is_screen_on: bool,  # noqa: FBT001
 ) -> None:
@@ -1479,12 +1535,43 @@ async def test_power_state_updates(
         connected_client,
         fake_tv,
         ep.GET_POWER_STATE,
-        {"state": power_state},
-        lambda state: state.power_state.get("state") == power_state,
+        power_state,
+        lambda state: state.power_state == {"returnValue": True, **power_state},
     )
 
     assert connected_client.tv_state.is_on is is_on
     assert connected_client.tv_state.is_screen_on is is_screen_on
+
+
+async def test_power_off_processing_then_active(
+    connected_client: WebOsClient, fake_tv: FakeTv
+) -> None:
+    """Test a shutdown announced in processing reports off until Active again."""
+    # the fake TV starts in the Active state
+    assert connected_client.tv_state.is_on is True
+    states: list[bool] = []
+
+    async def on_state(state: WebOsTvState) -> None:
+        states.append(state.is_on)
+
+    await connected_client.register_state_update_callback(on_state)
+    states.clear()  # registering calls back with the current state
+
+    for payload in (
+        {"state": "Active", "processing": "Request Power Off"},
+        {"state": "Active"},
+    ):
+        await push_and_wait(
+            connected_client,
+            fake_tv,
+            ep.GET_POWER_STATE,
+            payload,
+            lambda state, payload=payload: (
+                state.power_state == {"returnValue": True, **payload}
+            ),
+        )
+
+    assert states == [False, True]
 
 
 @pytest.mark.parametrize(
