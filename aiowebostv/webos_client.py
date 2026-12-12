@@ -42,7 +42,8 @@ CLOSE_TIMEOUT = 1  # Timeout for the websocket closing handshake
 # Timeout for tasks and state update callbacks to finish when closing
 CLOSEOUT_TIMEOUT = 5
 
-HEARTBEAT = 5
+# aiohttp waits heartbeat / 2 for a PONG, and a busy TV can take over 3s to answer
+HEARTBEAT = 10
 
 SOUND_OUTPUTS_TO_DELAY_CONSECUTIVE_VOLUME_STEPS = {"external_arc"}
 
