@@ -536,6 +536,9 @@ class WebOsClient:
         ]
         if errors:
             raise errors[0]
+        # Treat HDMI signal reporting as optional since not all TVs support it.
+        with suppress(WebOsTvCommandError):
+            await self.subscribe_hdmi_signal_info(self.set_hdmi_signal_info_state)
         self.do_state_update = True
         await self.do_state_update_callbacks()
 
@@ -996,6 +999,11 @@ class WebOsClient:
         for extinput in extinputs:
             self.tv_state.inputs[extinput["appId"]] = extinput
 
+        await self.do_state_update_callbacks()
+
+    async def set_hdmi_signal_info_state(self, info: dict[str, Any]) -> None:
+        """Set HDMI signal state and notify listeners."""
+        self.tv_state.hdmi_signal_info = info
         await self.do_state_update_callbacks()
 
     async def set_sound_output_state(self, sound_output: str) -> None:
@@ -1516,6 +1524,19 @@ class WebOsClient:
             await callback(payload.get("devices"))
 
         return await self.subscribe(inputs, ep.GET_INPUTS)
+
+    async def subscribe_hdmi_signal_info(self, callback: Callable) -> dict[str, Any]:
+        """Subscribe to HDMI signal information for all reported ports."""
+
+        def has_signal_fields(info: object) -> bool:
+            # The TV mixes port entries with response metadata,
+            # e.g. {"returnValue": true, "HDMI1": {"5v": "TRUE", "signal": "FALSE"}}.
+            return isinstance(info, dict) and "5v" in info and "signal" in info
+
+        async def hdmi_signal_info(payload: dict[str, Any]) -> None:
+            await callback({k: v for k, v in payload.items() if has_signal_fields(v)})
+
+        return await self.subscribe(hdmi_signal_info, ep.GET_HDMI_SIGNAL_INFO)
 
     async def get_input(self) -> dict[str, Any] | None:
         """Get current input."""
