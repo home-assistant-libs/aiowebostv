@@ -25,6 +25,10 @@ def test_tv_state_clear() -> None:
         volume_status={"volume": 10, "volumeSyncable": True},
         apps={"netflix": {}},
         inputs={"hdmi1": {}},
+        hdmi_signal_info={
+            "HDMI1": {"signal": "TRUE", "5v": "TRUE"},
+            "HDMI2": {"signal": "FALSE", "5v": "TRUE"},
+        },
         media_state=[{"playState": "playing"}],
         current_channel={"channelId": "1"},
         channel_info={"channel": {}},
