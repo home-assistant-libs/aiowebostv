@@ -45,7 +45,7 @@ REGISTRATION_PAYLOAD = {
             "READ_INSTALLED_APPS",
             "READ_SETTINGS",
         ],
-        "signatures": [{"signature": SIGNATURE, "signatureVersion": 1}],
+        # "signatures": [{"signature": SIGNATURE, "signatureVersion": 1}],
         "signed": {
             "appId": "com.lge.test",
             "created": "20140509",
