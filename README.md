@@ -124,16 +124,6 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-### HDMI signal state
-
-On supported TVs, the client subscribes to HDMI signal changes automatically.
-`tv_state.hdmi_signal_info` preserves each port entry exactly as the TV reports it
-when both `signal` (video signal) and `5v` (HDMI power) are present. For example,
-a powered source with no video signal can report `{"signal": "FALSE", "5v": "TRUE"}`.
-
-Changes are delivered through the state update callback without polling. The mapping
-is empty when HDMI reporting is unsupported or the client disconnects.
-
 ### Errors
 
 All errors derive from `WebOsTvError`:
