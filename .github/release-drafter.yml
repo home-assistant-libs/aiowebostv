@@ -1,57 +1,62 @@
-change-template: "- #$NUMBER - $TITLE (@$AUTHOR)"
+pr-template: "- #$PR_NUMBER - $PR_TITLE (@$PR_AUTHOR)"
 
 name-template: "v$RESOLVED_VERSION"
 tag-template: "v$RESOLVED_VERSION"
 
 categories:
   - title: "🚨 Breaking changes"
-    label: "breaking-change"
+    when:
+      label: "breaking-change"
 
   - title: "✨ New features"
-    label: "new-feature"
+    when:
+      label: "new-feature"
 
   - title: "🐛 Bug fixes"
-    label: "bugfix"
+    when:
+      label: "bugfix"
 
   - title: "🚀 Enhancements"
-    labels:
-      - "enhancement"
-      - "refactor"
-      - "performance"
+    when:
+      labels:
+        - "enhancement"
+        - "refactor"
+        - "performance"
 
   - title: "🧰 Maintenance"
-    labels:
-      - "maintenance"
-      - "ci"
+    when:
+      labels:
+        - "maintenance"
+        - "ci"
 
   - title: "📚 Documentation"
-    labels:
-      - "documentation"
+    when:
+      labels:
+        - "documentation"
 
   - title: "⬆️ Dependency updates"
     collapse-after: 1
-    labels:
-      - "dependencies"
+    when:
+      labels:
+        - "dependencies"
 
-version-resolver:
-  major:
-    labels:
-      - "major"
-      - "breaking-change"
-  minor:
-    labels:
-      - "minor"
-      - "new-feature"
-  patch:
-    labels:
-      - "bugfix"
-      - "ci"
-      - "dependencies"
-      - "documentation"
-      - "enhancement"
-      - "performance"
-      - "refactor"
-  default: patch
+  # Version resolution (highest increment wins, default patch)
+  - type: "version-resolver"
+    semver-increment: "major"
+    when:
+      labels:
+        - "major"
+        - "breaking-change"
+
+  - type: "version-resolver"
+    semver-increment: "minor"
+    when:
+      labels:
+        - "minor"
+        - "new-feature"
+
+  - type: "version-resolver"
+    semver-increment: "patch"
 
 template: |
   ## What's Changed
