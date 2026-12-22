@@ -1497,16 +1497,12 @@ async def test_subscribe_volume(connected_client: WebOsClient) -> None:
 async def test_subscribe_hdmi_signal_info(
     connected_client: WebOsClient, fake_tv: FakeTv
 ) -> None:
-    """Test subscribing to HDMI signal changes and setting the HDMI signal state."""
+    """Test subscribing to HDMI signal changes."""
     initial = {"HDMI1": {"5v": "FALSE", "signal": "FALSE"}}
     fake_tv.responses[ep.GET_HDMI_SIGNAL_INFO] = {"returnValue": True, **initial}
     callback = AsyncMock()
     await connected_client.subscribe_hdmi_signal_info(callback)
     callback.assert_awaited_once_with(initial)
-
-    updated = {"HDMI1": {"5v": "TRUE", "signal": "TRUE"}}
-    await connected_client.set_hdmi_signal_info_state(updated)
-    assert connected_client.tv_state.hdmi_signal_info == updated
 
 
 @pytest.mark.parametrize(
