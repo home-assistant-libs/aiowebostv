@@ -5,15 +5,6 @@
 
 version: 2
 enable-beta-ecosystems: true  # Required to use the pre-commit ecosystem
-multi-ecosystem-groups:
-  ruff:
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 10
-  ty-checker:
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 10
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -32,23 +23,3 @@ updates:
     groups:
       pre-commit:
         patterns: ["*"]
-        exclude-patterns:
-          - "*/astral-sh/ruff-pre-commit"
-          - "*/astral-sh/ty-pre-commit"
-  # Keep ruff and ty in uv.lock and pre-commit in sync with a single PR
-  - package-ecosystem: "uv"
-    directory: "/"
-    patterns: ["ruff"]
-    multi-ecosystem-group: "ruff"
-  - package-ecosystem: "pre-commit"
-    directory: "/"
-    patterns: ["*/astral-sh/ruff-pre-commit"]
-    multi-ecosystem-group: "ruff"
-  - package-ecosystem: "uv"
-    directory: "/"
-    patterns: ["ty"]
-    multi-ecosystem-group: "ty-checker"
-  - package-ecosystem: "pre-commit"
-    directory: "/"
-    patterns: ["*/astral-sh/ty-pre-commit"]
-    multi-ecosystem-group: "ty-checker"

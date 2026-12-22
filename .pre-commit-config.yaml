@@ -15,13 +15,29 @@ repos:
     hooks:
       - id: check-docstring-first
       - id: debug-statements
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.8
+  # ruff and ty run from the project environment (uv sync), so their
+  # versions come only from pyproject.toml / uv.lock
+  - repo: local
     hooks:
       - id: ruff
-        args:
-          - --fix
+        name: ruff
+        entry: ruff check --force-exclude --fix
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
       - id: ruff-format
+        name: ruff-format
+        entry: ruff format --force-exclude
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
+      - id: ty
+        name: ty
+        entry: ty check
+        language: system
+        types_or: [python, pyi]
+        pass_filenames: false
+        require_serial: true
   - repo: https://github.com/asottile/pyupgrade
     rev: v3.22.0
     hooks:
@@ -31,10 +47,6 @@ repos:
     rev: 6.3.0
     hooks:
       - id: pydocstyle
-  - repo: https://github.com/astral-sh/ty-pre-commit
-    rev: v1.5.0
-    hooks:
-      - id: ty
   - repo: https://github.com/codespell-project/codespell
     rev: v2.4.3
     hooks:
