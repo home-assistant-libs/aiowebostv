@@ -581,7 +581,11 @@ async def test_is_connected_during_failed_connect_closeout(
 
 @pytest.mark.parametrize(
     ("msg_type", "uri"),
-    [("request", ep.GET_SOFTWARE_INFO), ("subscribe", ep.GET_POWER_STATE)],
+    [
+        ("request", ep.GET_SOFTWARE_INFO),
+        ("subscribe", ep.GET_POWER_STATE),
+        ("subscribe", ep.GET_HDMI_SIGNAL_INFO),
+    ],
 )
 async def test_tv_closes_during_connect(
     client: WebOsClient, fake_tv: FakeTv, msg_type: str, uri: str
@@ -602,6 +606,21 @@ async def test_tv_closes_during_connect(
         await asyncio.wait_for(connect, 1)
     # The failed setup request is the cause
     assert isinstance(exc_info.value.__cause__, WebOsTvCommandError)
+    await assert_disconnected(client)
+
+
+async def test_hdmi_signal_info_timeout_during_connect(
+    client: WebOsClient, fake_tv: FakeTv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test an unanswered HDMI subscription fails connect."""
+    monkeypatch.setattr(webos_client, "REQUEST_TIMEOUT", 0.05)
+    del fake_tv.responses[ep.GET_HDMI_SIGNAL_INFO]
+
+    with pytest.raises(WebOsTvConnectionError) as exc_info:
+        await client.connect()
+
+    assert ep.GET_HDMI_SIGNAL_INFO in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, WebOsTvCommandTimeoutError)
     await assert_disconnected(client)
 
 
