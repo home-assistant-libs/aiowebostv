@@ -124,6 +124,7 @@ async def test_connect(connected_client: WebOsClient, fake_tv: FakeTv) -> None:
     assert state.hdmi_signal_info == {
         "HDMI1": {"5v": "FALSE", "signal": "FALSE"},
         "HDMI2": {"5v": "FALSE", "signal": "FALSE"},
+        "returnValue": True,
     }
     assert state.channels == [{"channelId": "1", "channelName": "News"}]
     assert state.media_state == []
@@ -1461,6 +1462,7 @@ async def test_callback_awaiting_disconnect(
             {
                 "HDMI1": {"5v": "TRUE", "signal": "TRUE"},
                 "HDMI2": {"5v": "TRUE", "signal": "FALSE"},
+                "returnValue": True,
             },
         ),
         (ep.GET_CURRENT_APP_INFO, {"appId": "netflix"}, "current_app_id", "netflix"),
@@ -1498,8 +1500,8 @@ async def test_subscribe_hdmi_signal_info(
     connected_client: WebOsClient, fake_tv: FakeTv
 ) -> None:
     """Test subscribing to HDMI signal changes."""
-    initial = {"HDMI1": {"5v": "FALSE", "signal": "FALSE"}}
-    fake_tv.responses[ep.GET_HDMI_SIGNAL_INFO] = {"returnValue": True, **initial}
+    initial = {"HDMI1": {"5v": "FALSE", "signal": "FALSE"}, "returnValue": True}
+    fake_tv.responses[ep.GET_HDMI_SIGNAL_INFO] = initial
     callback = AsyncMock()
     await connected_client.subscribe_hdmi_signal_info(callback)
     callback.assert_awaited_once_with(initial)

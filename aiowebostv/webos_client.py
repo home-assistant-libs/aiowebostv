@@ -1525,16 +1525,7 @@ class WebOsClient:
 
     async def subscribe_hdmi_signal_info(self, callback: Callable) -> dict[str, Any]:
         """Subscribe to HDMI signal information for all reported ports."""
-
-        def has_signal_fields(info: object) -> bool:
-            # The TV mixes port entries with response metadata,
-            # e.g. {"returnValue": true, "HDMI1": {"5v": "TRUE", "signal": "FALSE"}}.
-            return isinstance(info, dict) and "5v" in info and "signal" in info
-
-        async def hdmi_signal_info(payload: dict[str, Any]) -> None:
-            await callback({k: v for k, v in payload.items() if has_signal_fields(v)})
-
-        return await self.subscribe(hdmi_signal_info, ep.GET_HDMI_SIGNAL_INFO)
+        return await self.subscribe(callback, ep.GET_HDMI_SIGNAL_INFO)
 
     async def get_input(self) -> dict[str, Any] | None:
         """Get current input."""
