@@ -522,7 +522,7 @@ class WebOsClient:
             self.subscribe_volume_status(self.set_volume_status_state),
             self.subscribe_apps(self.set_apps_state),
             self.subscribe_inputs(self.set_inputs_state),
-            self._subscribe_hdmi_signal_info(),
+            self.subscribe_hdmi_signal_info(self.set_hdmi_signal_info_state),
             self.subscribe_sound_output(self.set_sound_output_state),
             self.subscribe_media_foreground_app(self.set_media_state),
         }
@@ -539,11 +539,6 @@ class WebOsClient:
             raise errors[0]
         self.do_state_update = True
         await self.do_state_update_callbacks()
-
-    async def _subscribe_hdmi_signal_info(self) -> None:
-        """Subscribe to HDMI signal info, not supported by all TVs."""
-        with suppress(WebOsTvResponseTypeError):
-            await self.subscribe_hdmi_signal_info(self.set_hdmi_signal_info_state)
 
     def _cancel_tasks(self) -> None:
         """Cancel all tasks."""
