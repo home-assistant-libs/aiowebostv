@@ -32,6 +32,7 @@ class WebOsTvState:
     volume_status: dict[str, Any] = field(default_factory=dict)
     apps: dict[str, Any] = field(default_factory=dict)
     inputs: dict[str, Any] = field(default_factory=dict)
+    hdmi_signal_info: dict[str, Any] = field(default_factory=dict)
     media_state: list[dict[str, Any]] = field(default_factory=list)
     # Can't be empty dict, None is used to check if we need to subscribe to updates
     current_channel: dict[str, Any] | None = None

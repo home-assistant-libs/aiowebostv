@@ -51,6 +51,11 @@ def default_responses() -> dict[str, dict[str, Any] | None]:
             "devices": [{"appId": "com.webos.app.hdmi1", "label": "HDMI 1"}],
             "returnValue": True,
         },
+        ep.GET_HDMI_SIGNAL_INFO: {
+            "HDMI1": {"5v": "FALSE", "signal": "FALSE"},
+            "HDMI2": {"5v": "FALSE", "signal": "FALSE"},
+            "returnValue": True,
+        },
         ep.GET_SOUND_OUTPUT: {"soundOutput": "tv_speaker", "returnValue": True},
         ep.GET_MEDIA_FOREGROUND_APP_INFO: {
             "foregroundAppInfo": [],

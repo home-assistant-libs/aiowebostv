@@ -522,6 +522,7 @@ class WebOsClient:
             self.subscribe_volume_status(self.set_volume_status_state),
             self.subscribe_apps(self.set_apps_state),
             self.subscribe_inputs(self.set_inputs_state),
+            self.subscribe_hdmi_signal_info(self.set_hdmi_signal_info_state),
             self.subscribe_sound_output(self.set_sound_output_state),
             self.subscribe_media_foreground_app(self.set_media_state),
         }
@@ -996,6 +997,11 @@ class WebOsClient:
         for extinput in extinputs:
             self.tv_state.inputs[extinput["appId"]] = extinput
 
+        await self.do_state_update_callbacks()
+
+    async def set_hdmi_signal_info_state(self, info: dict[str, Any]) -> None:
+        """Set HDMI signal state and notify listeners."""
+        self.tv_state.hdmi_signal_info = info
         await self.do_state_update_callbacks()
 
     async def set_sound_output_state(self, sound_output: str) -> None:
@@ -1516,6 +1522,10 @@ class WebOsClient:
             await callback(payload.get("devices"))
 
         return await self.subscribe(inputs, ep.GET_INPUTS)
+
+    async def subscribe_hdmi_signal_info(self, callback: Callable) -> dict[str, Any]:
+        """Subscribe to HDMI signal information for all reported ports."""
+        return await self.subscribe(callback, ep.GET_HDMI_SIGNAL_INFO)
 
     async def get_input(self) -> dict[str, Any] | None:
         """Get current input."""
